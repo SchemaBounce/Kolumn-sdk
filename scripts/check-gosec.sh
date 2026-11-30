@@ -10,16 +10,17 @@
 # checks that every Go file parses (`gofmt -e -l .` exits non-zero on a
 # syntax error) and fails if one does not.
 #
-# When gosec is not installed the check did not run: the hook prints
-# SKIPPED and exits 0 so other hooks can still be used. That is the only
-# case in which it exits 0 without checking.
+# When gosec is not installed the check cannot run, so the hook fails with an
+# install hint. It never prints SKIPPED and passes.
 
 set -euo pipefail
 
 if ! command -v gosec >/dev/null 2>&1; then
-    echo "SKIPPED: gosec is not installed, so this check did not run."
-    echo "Install it with: go install github.com/securego/gosec/v2/cmd/gosec@latest"
-    exit 0
+    # A missing tool is a failure: a check that did not run must not pass.
+    echo "gosec: not installed, so this check cannot run." >&2
+    echo "Install the pinned version with: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0" >&2
+    echo "(the sandbox does this in .schemabounce/pipeline.yaml setup; it lands in \$(go env GOPATH)/bin, which must be on PATH)" >&2
+    exit 1
 fi
 
 if ! gofmt -e -l . >/dev/null; then

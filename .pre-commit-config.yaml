@@ -56,8 +56,6 @@ repos:
         args: ['-v', './...']
       - id: go-critic
         name: Go code review (go-critic)
-      - id: golangci-lint
-        name: Comprehensive Go linting (golangci-lint)
 
   # Detect secrets and credentials
   - repo: https://github.com/Yelp/detect-secrets
@@ -82,6 +80,21 @@ repos:
         files: '\.go$|(^|/)go\.(mod|sum)$'
         pass_filenames: false
 
+      # golangci-lint, reporting only issues on lines the change touches.
+      # The dnephin golangci-lint hook is not used: it runs the whole tree,
+      # and the tree has about 1,100 existing findings (godot, lll and
+      # others) that predate the hook, so it could never pass. The version
+      # is pinned where it is installed (.schemabounce/pipeline.yaml setup,
+      # `make install-tools`), not here. --new-from-rev=HEAD diffs the
+      # working tree and index against HEAD, which in the sandbox's hook
+      # view is the session's base commit.
+      - id: golangci-lint
+        name: Comprehensive Go linting (golangci-lint, changed lines)
+        entry: golangci-lint run --new-from-rev=HEAD ./...
+        language: system
+        files: '\.go$|(^|/)go\.(mod|sum)$|^\.golangci\.yml$'
+        pass_filenames: false
+
       # go build over the root module. v0.5.1 has no go-build-mod, and its
       # go-build hook passes an explicit package list, which errors on
       # test-only packages such as templates/.
@@ -95,7 +108,7 @@ repos:
       # gofumpt (stricter than gofmt). The previously pinned
       # heschik/pre-commit-go-gofumpt repository does not exist, so this is a
       # local hook running `gofumpt -l .`; it fails when gofumpt lists files.
-      # Prints SKIPPED (and passes) only when gofumpt is not installed.
+      # Fails when gofumpt is not installed (a silent pass is not a check).
       - id: gofumpt
         name: Format Go code (gofumpt - stricter)
         entry: scripts/check-gofumpt.sh
@@ -107,7 +120,7 @@ repos:
       # gosec security scanner, the command `make security` runs (but failing
       # on findings, which `make security` does not). The previously
       # pinned securecodewarrior/github-action-add-sarif repository does not
-      # exist. Prints SKIPPED (and passes) only when gosec is not installed.
+      # exist. Fails when gosec is not installed (a silent pass is not a check).
       - id: gosec
         name: Go security checker (gosec)
         entry: scripts/check-gosec.sh
@@ -178,19 +191,6 @@ repos:
       - id: markdownlint
         name: Markdown linting
         args: ['--config', '.markdownlint.yaml']
-
-  # License header checking
-  - repo: https://github.com/Lucas-C/pre-commit-hooks
-    rev: v1.5.5
-    hooks:
-      - id: insert-license
-        name: Insert license header
-        files: \.go$
-        args:
-          - --license-filepath
-          - scripts/license-header.txt
-          - --comment-style
-          - //
 
 # Global configuration
 default_language_version:

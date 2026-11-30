@@ -6,16 +6,17 @@
 # fails when gofumpt lists any file. This hook only reports; run
 # `gofumpt -w .` (or `make fmt`) to apply the changes.
 #
-# When gofumpt is not installed the check did not run: the hook prints
-# SKIPPED and exits 0 so other hooks can still be used. That is the only
-# case in which it exits 0 without checking.
+# When gofumpt is not installed the check cannot run, so the hook fails with an
+# install hint. It never prints SKIPPED and passes.
 
 set -euo pipefail
 
 if ! command -v gofumpt >/dev/null 2>&1; then
-    echo "SKIPPED: gofumpt is not installed, so this check did not run."
-    echo "Install it with: go install mvdan.cc/gofumpt@latest"
-    exit 0
+    # A missing tool is a failure: a check that did not run must not pass.
+    echo "gofumpt: not installed, so this check cannot run." >&2
+    echo "Install the pinned version with: go install mvdan.cc/gofumpt@v0.9.2" >&2
+    echo "(the sandbox does this in .schemabounce/pipeline.yaml setup; it lands in \$(go env GOPATH)/bin, which must be on PATH)" >&2
+    exit 1
 fi
 
 # gofumpt exits non-zero on parse errors; set -e propagates that.

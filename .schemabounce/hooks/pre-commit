@@ -1,0 +1,36 @@
+#!/bin/sh
+# Runs this repository's .pre-commit-config.yaml hooks in a hosted code session.
+#
+# Why a wrapper and not the runner's own pre-commit support: the sandbox image
+# has no pre-commit and none of the Go tools the hooks call, and no directory
+# on its PATH is writable by the session user. The setup steps in
+# .schemabounce/pipeline.yaml install them under $HOME/.local/bin and
+# $HOME/go/bin, so this script puts those two directories on PATH itself. The
+# runner's own pre-commit check looks at the image PATH before any repository
+# code runs, so it would report the tool missing and skip.
+#
+# The runner runs this file with `sh -e` from the base commit, inside a
+# temporary git directory whose HEAD is the base commit and whose index holds
+# the session's change (GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE are already
+# exported). Developers on a laptop use `pre-commit install` instead.
+set -e
+
+PATH="$HOME/.local/bin:${GOBIN:-$(go env GOPATH)/bin}:$PATH"
+export PATH
+
+if ! command -v pre-commit >/dev/null 2>&1; then
+  echo "pre-commit is not installed, so the commit hooks cannot run." >&2
+  echo "Run the setup steps in .schemabounce/pipeline.yaml (hook-tools), or: pip3 install --user pre-commit==4.0.1" >&2
+  exit 1
+fi
+
+export GIT_AUTHOR_NAME=sb-hooks GIT_AUTHOR_EMAIL=sb-hooks@localhost
+export GIT_COMMITTER_NAME=sb-hooks GIT_COMMITTER_EMAIL=sb-hooks@localhost
+
+base="$(git rev-parse --verify HEAD)"
+tree="$(git write-tree)"
+head="$(git commit-tree -p "$base" -m sb-hooks "$tree")"
+cfg="$(mktemp)"
+trap 'rm -f "$cfg"' EXIT
+git show "$base:.pre-commit-config.yaml" > "$cfg"
+pre-commit run -c "$cfg" --from-ref "$base" --to-ref "$head"

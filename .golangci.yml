@@ -106,10 +106,6 @@ linters-settings:
       - tx
       - ctx
 
-  # Documentation
-  godoc:
-    check-all: true
-
   # Comment formatting
   godot:
     scope: declarations
@@ -173,7 +169,8 @@ linters:
     - gosec             # Security issues
 
     # Documentation
-    - godoc             # Documentation
+    # godoc was listed here, but golangci-lint has no linter by that name
+    # (it is not in v1.64 or v2), so every run failed on the config.
     - godot             # Comment formatting
 
     # Bugs and correctness
@@ -245,11 +242,6 @@ issues:
     - path: ".*\\.pb\\.go"
       linters:
         - lll
-
-    # Exclude documentation requirements for internal files
-    - path: internal/
-      linters:
-        - godoc
 
 severity:
   default-severity: error

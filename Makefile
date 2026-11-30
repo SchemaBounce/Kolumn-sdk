@@ -47,11 +47,11 @@ setup: install-tools deps-verify ## Set up development environment
 install-tools: ## Install required development tools
 	@echo -e "$(GREEN)Installing development tools...$(NC)"
 	@echo -e "$(BLUE)Installing Go tools...$(NC)"
-	@go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-	@go install mvdan.cc/gofumpt@latest
-	@go install github.com/securego/gosec/v2/cmd/gosec@latest
-	@go install golang.org/x/tools/cmd/goimports@latest
-	@go install github.com/go-critic/go-critic/cmd/gocritic@latest
+	@go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+	@go install mvdan.cc/gofumpt@v0.9.2
+	@go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+	@go install golang.org/x/tools/cmd/goimports@v0.52.0
+	@go install github.com/go-critic/go-critic/cmd/gocritic@v0.14.2
 	@go install honnef.co/go/tools/cmd/staticcheck@latest
 	@echo -e "$(GREEN)✅ Go tools installed$(NC)"
 	@echo -e "$(YELLOW)Note: Also install pre-commit: pip install pre-commit$(NC)"
@@ -157,7 +157,7 @@ security: ## Run security checks
 		gosec -quiet ./...; \
 		echo -e "$(GREEN)✅ gosec security scan passed$(NC)"; \
 	else \
-		echo -e "$(YELLOW)⚠️  gosec not installed. Install with: go install github.com/securego/gosec/v2/cmd/gosec@latest$(NC)"; \
+		echo -e "$(YELLOW)⚠️  gosec not installed. Install with: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0$(NC)"; \
 	fi
 	@echo -e "$(BLUE)Running secret detection...$(NC)"
 	@if command -v detect-secrets >/dev/null 2>&1; then \

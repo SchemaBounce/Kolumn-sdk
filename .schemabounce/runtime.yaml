@@ -4,7 +4,7 @@ kind: RepoRuntime
 toolchain:
   # gcc because the tests run with -race, which needs cgo.
   required: [go, git, gcc]
-  goVersion: '1.22'
+  goVersion: '1.26'
 
 # Requests, not grants. The platform clamps each to the workspace tier and
 # records what it changed. The SDK is small (22 packages, no sibling-repo
