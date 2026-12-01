@@ -14,6 +14,18 @@ sandbox:
   timeout: 45m
   # An ecosystem name, never a hostname: the platform owns the host list.
   ecosystems: [go]
+  # Code-session caches (dec-252), as core-api and Kolumn declare them. The go
+  # preset keeps the build cache (~/.cache/go-build) and include: [downloads]
+  # adds the module cache; the key is go.sum plus the Go version. Setup compiles
+  # the commit hook's pinned tools from source, so a warm cache cuts sandbox
+  # preparation roughly in half or better (local sessions, 2026-12-01).
+  caches:
+    - preset: go
+      include: [downloads]
+  # Save the base branch's cache once per key, after setup and before the
+  # agent's first turn, so later sessions start warm.
+  prebuild:
+    enabled: true
 
 defaults:
   engine: claude_code
