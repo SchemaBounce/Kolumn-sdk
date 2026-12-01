@@ -39,6 +39,14 @@ setup:
   - name: hook-gosec
     run: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
     timeout: 10m
+  # Build every hook's environment now (markdownlint's node packages and the
+  # rest). During the commit-hook check the package proxy is read-only, so a
+  # hook that installs on first use is refused and slowed: markdownlint
+  # fetched from npm on every run (local session cs_la9o7hka, 2026-12-01).
+  # The result lives in ~/.cache/pre-commit, cached by runtime.yaml.
+  - name: hook-envs
+    run: $HOME/.local/bin/pre-commit install-hooks
+    timeout: 10m
 
 pipeline:
   - name: plan

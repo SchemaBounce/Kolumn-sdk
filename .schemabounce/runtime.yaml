@@ -22,6 +22,12 @@ sandbox:
   caches:
     - preset: go
       include: [downloads]
+    # The hook environments the hook-envs setup step builds, keyed on the
+    # hook versions pinned in .pre-commit-config.yaml.
+    - name: pre-commit
+      paths: ['~/.cache/pre-commit']
+      key:
+        files: ['.pre-commit-config.yaml']
   # Save the base branch's cache once per key, after setup and before the
   # agent's first turn, so later sessions start warm.
   prebuild:
