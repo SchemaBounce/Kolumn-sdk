@@ -7,7 +7,7 @@
 Use `Yellow` (`\033[38;5;178m`) instead for all warning, drift, update, and attention-drawing output.
 
 This applies to:
-- `FormatTerraformStyle` and `FormatTerraformStyleWithDuration` (update/modify actions)
+- `FormatResourceAction` and `FormatResourceActionWithDuration` (update/modify actions)
 - `FormatHumanStatusLine` status tags
 - `SimplifyProviderLog` output
 - Any new UI output code
