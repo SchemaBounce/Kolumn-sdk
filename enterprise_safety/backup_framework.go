@@ -558,9 +558,13 @@ func (f *BackupIntegrityFramework) getTableDataInfo(db *sql.DB, objRef ObjectRef
 		checksumQuery := fmt.Sprintf("CHECKSUM TABLE %s", name) // #nosec G201 -- name is validated by qualifiedSQLName
 		var tableName, checksumResult sql.NullString
 		err = db.QueryRow(checksumQuery).Scan(&tableName, &checksumResult)
-		if err == nil && checksumResult.Valid {
-			checksum = checksumResult.String
+		if err != nil {
+			return "", 0, 0, fmt.Errorf("checksum %s: %w", name, err)
 		}
+		if !checksumResult.Valid {
+			return "", 0, 0, fmt.Errorf("checksum %s: table not found", name)
+		}
+		checksum = checksumResult.String
 	}
 
 	// Estimate data size (simplified)
