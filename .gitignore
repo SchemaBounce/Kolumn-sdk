@@ -39,6 +39,9 @@ go.work.sum
 # The shared project settings file is versioned: it enables the SchemaBounce
 # agent kit for everyone here (dec-125 clause 1). Local settings stay ignored.
 !.claude/settings.json
+# The rules are versioned too: .schemabounce/context.yaml points hosted code
+# sessions at them, and an ignored file never reaches a session.
+!.claude/rules/
 .mcp.json
 
 # OS files
