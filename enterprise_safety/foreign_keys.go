@@ -40,6 +40,7 @@ JOIN pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = cols.parent_at
 WHERE c.contype = 'f'
   AND c.conparentid = 0
   AND cn.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT pg_is_other_temp_schema(cn.oid)
 ORDER BY cn.nspname, ct.relname, c.conname, cols.ord`
 
 const mysqlAllForeignKeysQuery = `
@@ -94,7 +95,10 @@ WHERE referenced_table_name IS NOT NULL
 ORDER BY table_schema, table_name, constraint_name, ordinal_position`
 
 // loadAllForeignKeys discovers every user-schema foreign key constraint from
-// the database catalog for the framework's provider.
+// the database catalog for the framework's provider. On PostgreSQL it needs
+// version 11 or later (pg_constraint.conparentid). It skips the per-partition
+// copies of a foreign key and other sessions' temporary tables, which no
+// other session can read.
 func (f *CascadeDeleteTestFramework) loadAllForeignKeys(
 	ctx context.Context, db *sql.DB,
 ) ([]foreignKeyRelation, error) {
@@ -145,14 +149,17 @@ func (f *CascadeDeleteTestFramework) loadTableForeignKeys(
 
 func queryForeignKeyRelations(
 	ctx context.Context, db *sql.DB, query string, args ...interface{},
-) ([]foreignKeyRelation, error) {
+) (relations []foreignKeyRelation, err error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query foreign keys: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			relations, err = nil, fmt.Errorf("close foreign key rows: %w", closeErr)
+		}
+	}()
 
-	var relations []foreignKeyRelation
 	indexByKey := make(map[string]int)
 
 	for rows.Next() {
