@@ -326,3 +326,49 @@ func TestBuildOrphanCountQueryQuotesCatalogNames(t *testing.T) {
 		t.Errorf("unsupported provider: buildOrphanCountQuery = %q, nil; want an error", q)
 	}
 }
+
+// closeErrRows is a catalog result whose Close fails, as a dropped
+// connection can make it do after the last row.
+type closeErrRows struct{ integrityRows }
+
+func (r *closeErrRows) Close() error { return errors.New("connection reset while closing rows") }
+
+// TestRunReferentialIntegrityTestReportsCatalogCloseError verifies that an
+// error closing the catalog rows fails the check instead of being dropped.
+func TestRunReferentialIntegrityTestReportsCatalogCloseError(t *testing.T) {
+	t.Parallel()
+	db, st := newIntegrityStubDB(t)
+	st.queryRows = func(query string) driver.Rows {
+		if strings.Contains(query, "pg_constraint") {
+			return &closeErrRows{integrityRows{
+				cols: []string{"conname", "cs", "ct", "cc", "ps", "pt", "pc"},
+				rows: [][]driver.Value{
+					{"fk_orders_customers", "sales", "orders", "customer_id", "sales", "customers", "id"},
+				},
+			}}
+		}
+		return nil
+	}
+
+	res := NewCascadeDeleteTestFramework("postgres").RunReferentialIntegrityTest(context.Background(), db)
+	if res.Success {
+		t.Fatal("RunReferentialIntegrityTest succeeded although closing the catalog rows failed")
+	}
+	// database/sql reports a Close failure at the end of iteration through
+	// rows.Err(); the deferred Close check covers early returns.
+	if !strings.Contains(res.Error, "connection reset while closing rows") {
+		t.Errorf("Error = %q, want the close failure", res.Error)
+	}
+}
+
+// TestAllForeignKeysQuerySkipsOtherSessionsTempTables pins the filter that
+// keeps another session's temporary tables, which this session cannot read,
+// out of the PostgreSQL catalog read.
+func TestAllForeignKeysQuerySkipsOtherSessionsTempTables(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"c.conparentid = 0", "NOT pg_is_other_temp_schema(cn.oid)"} {
+		if !strings.Contains(pgAllForeignKeysQuery, want) {
+			t.Errorf("pgAllForeignKeysQuery lacks %q", want)
+		}
+	}
+}
