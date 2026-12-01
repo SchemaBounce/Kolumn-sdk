@@ -8,10 +8,10 @@ run:
   allow-parallel-runners: true
 
 output:
-  format: colored-line-number
+  formats:
+    - format: colored-line-number
   print-issued-lines: true
   print-linter-name: true
-  uniq-by-line: true
   sort-results: true
 
 linters-settings:
@@ -23,14 +23,6 @@ linters-settings:
       - fmt.Print
       - fmt.Println
       - fmt.Printf
-
-  # Ineffective assignments
-  ineffassign:
-    check-exported: true
-
-  # Unused code
-  unused:
-    check-exported: false
 
   # Code complexity
   gocyclo:
@@ -60,7 +52,10 @@ linters-settings:
 
   # Import sorting
   gci:
-    local-prefixes: github.com/schemabounce/kolumn
+    sections:
+      - standard
+      - default
+      - prefix(github.com/schemabounce/kolumn)
     skip-generated: true
 
   # Code formatting
@@ -69,7 +64,6 @@ linters-settings:
 
   # More strict formatting
   gofumpt:
-    lang-version: "1.21"
     extra-rules: true
 
   # Security issues
@@ -78,14 +72,6 @@ linters-settings:
     confidence: "medium"
     excludes:
       - G104 # Audit errors not checked (too noisy for SDK)
-    rules:
-      G401: true  # Detect weak crypto
-      G501: true  # Detect weak crypto import
-      G502: true  # Detect weak crypto import
-
-  # Style issues
-  golint:
-    min-confidence: 0.8
 
   # Variable naming
   varnamelen:
@@ -129,10 +115,6 @@ linters-settings:
   # Interface definitions
   interfacebloat:
     max: 10
-
-  # Maintain zero values
-  zerologlint:
-    check-events: true
 
   # Error wrapping
   wrapcheck:
@@ -189,22 +171,13 @@ linters:
 
   disable:
     - exhaustive        # Too strict for SDK
-    - exhaustivestruct  # Too strict for SDK
     - forbidigo         # No forbidden identifiers needed
     - forcetypeassert   # Type assertions are OK in SDK
-    - ifshort           # Deprecated
-    - maligned          # Deprecated
-    - scopelint         # Deprecated
-    - interfacer        # Deprecated
-    - golint            # Deprecated
-    - nosnakecase       # We use snake_case in some places
-    - structcheck       # Deprecated
-    - varcheck          # Deprecated
-    - deadcode          # Deprecated
 
 issues:
   # Show only new issues for commits
   new: false
+  uniq-by-line: true
 
   # Maximum issues count per one linter
   max-issues-per-linter: 0
