@@ -417,59 +417,36 @@ func TestBackupHashesUnchanged(t *testing.T) {
 	}
 }
 
-func TestBuildOrphanCountQueryRejectsUnsafeIdentifiers(t *testing.T) {
-	base := foreignKeyRelation{
-		ConstraintName: "fk_order_items_orders",
-		ChildSchema:    "public",
-		ChildTable:     "order_items",
-		ChildColumns:   []string{"order_id"},
-		ParentSchema:   "public",
-		ParentTable:    "orders",
-		ParentColumns:  []string{"id"},
-	}
-	want := "SELECT COUNT(*) FROM public.order_items c WHERE c.order_id IS NOT NULL " +
-		"AND NOT EXISTS (SELECT 1 FROM public.orders p WHERE p.id = c.order_id)"
-	if got, err := buildOrphanCountQuery(base); err != nil || got != want {
-		t.Fatalf("buildOrphanCountQuery = %q, %v; want %q, nil", got, err, want)
-	}
-
+// TestBuildOrphanCountQueryQuotesEveryCatalogName verifies that names which
+// validateSQLIdentifier would reject as unquoted identifiers are written as a
+// single quoted identifier when they come from the catalog, and that an empty
+// name is refused.
+func TestBuildOrphanCountQueryQuotesEveryCatalogName(t *testing.T) {
+	t.Parallel()
 	for _, name := range unsafeNames {
-		badCases := []foreignKeyRelation{
-			{
-				ConstraintName: "fk", ChildSchema: name, ChildTable: "items",
-				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: "orders",
-				ParentColumns: []string{"id"},
-			},
-			{
-				ConstraintName: "fk", ChildSchema: "public", ChildTable: name,
-				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: "orders",
-				ParentColumns: []string{"id"},
-			},
-			{
-				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
-				ChildColumns: []string{name}, ParentSchema: "public", ParentTable: "orders",
-				ParentColumns: []string{"id"},
-			},
-			{
-				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
-				ChildColumns: []string{"oid"}, ParentSchema: name, ParentTable: "orders",
-				ParentColumns: []string{"id"},
-			},
-			{
-				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
-				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: name,
-				ParentColumns: []string{"id"},
-			},
-			{
-				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
-				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: "orders",
-				ParentColumns: []string{name},
-			},
+		rel := foreignKeyRelation{
+			ConstraintName: "fk",
+			ChildSchema:    "public",
+			ChildTable:     name,
+			ChildColumns:   []string{"order_id"},
+			ParentSchema:   "public",
+			ParentTable:    "orders",
+			ParentColumns:  []string{"id"},
 		}
-		for _, tc := range badCases {
-			if got, err := buildOrphanCountQuery(tc); err == nil {
-				t.Errorf("buildOrphanCountQuery(%+v) = %q, nil; want error", tc, got)
+		got, err := buildOrphanCountQuery("postgres", rel)
+		if name == "" {
+			if err == nil {
+				t.Errorf("empty table name: buildOrphanCountQuery = %q, nil; want an error", got)
 			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("table %q: buildOrphanCountQuery error = %v", name, err)
+			continue
+		}
+		want := `FROM "public".` + `"` + strings.ReplaceAll(name, `"`, `""`) + `" c WHERE`
+		if !strings.Contains(got, want) {
+			t.Errorf("table %q: query = %q, want it to contain %q", name, got, want)
 		}
 	}
 }

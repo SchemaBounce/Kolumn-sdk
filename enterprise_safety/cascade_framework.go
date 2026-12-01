@@ -188,8 +188,17 @@ func (f *CascadeDeleteTestFramework) RunCascadeDeleteTest(ctx context.Context, d
 	// Step 5: Analyze cascade behavior
 	result.ActualBehavior = f.analyzeCascadeBehavior(result.PreDeleteCounts, result.PostDeleteCounts, scenario)
 
-	// Step 6: Detect orphaned resources
-	result.OrphanedResources = f.detectOrphanedResources(ctx, db, scenario)
+	// Step 6: Detect orphaned resources. A check that could not run fails
+	// the test: reporting "no orphans" for it would be a fake pass.
+	orphans, err := f.detectOrphanedResources(ctx, db, scenario)
+	if err != nil {
+		result.Error = fmt.Sprintf("Orphan detection failed: %v", err)
+		if cleanupErr := f.cleanupTestEnvironment(ctx, db, scenario); cleanupErr != nil {
+			log.Printf("Cleanup warning: %v", cleanupErr)
+		}
+		return result
+	}
+	result.OrphanedResources = orphans
 
 	// Step 7: Check for integrity violations
 	result.IntegrityViolations = f.checkIntegrityViolations(ctx, db, scenario)
@@ -234,8 +243,17 @@ func (f *CascadeDeleteTestFramework) RunOrphanDetectionTest(ctx context.Context,
 	return result
 }
 
-// RunReferentialIntegrityTest tests referential integrity constraints
-func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(ctx context.Context, db *sql.DB) CascadeDeleteTestResult {
+// RunReferentialIntegrityTest checks every foreign key in the database catalog
+// for orphaned child rows whose non-NULL foreign key values have no matching
+// parent row. It fails closed whenever the database connection is nil, the
+// provider is unsupported, or any catalog/integrity query errors.
+//
+// Each foreign key costs one NOT EXISTS scan of its child table, so on a
+// large database the check can run for a long time. Bound it with ctx (a
+// deadline), or run it against a replica.
+func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(
+	ctx context.Context, db *sql.DB,
+) CascadeDeleteTestResult {
 	result := CascadeDeleteTestResult{
 		TestName:     "Referential Integrity Test",
 		TestType:     "referential_integrity",
@@ -250,8 +268,13 @@ func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(ctx context.Con
 		f.updateMetrics(result)
 	}()
 
-	// Test various referential integrity scenarios
-	violations := f.testReferentialIntegrity(ctx, db)
+	violations, err := f.testReferentialIntegrity(ctx, db)
+	if err != nil {
+		result.Success = false
+		result.Error = fmt.Sprintf("referential integrity check failed: %v", err)
+		return result
+	}
+
 	result.IntegrityViolations = violations
 	result.Success = len(violations) == 0
 
@@ -424,31 +447,41 @@ func (f *CascadeDeleteTestFramework) analyzeCascadeBehavior(preCount, postCount 
 	return actual
 }
 
+// detectOrphanedResources counts orphaned rows in every dependent table of
+// scenario. It returns an error, not an empty list, when any check cannot
+// run, so a failed check is never reported as "no orphans".
 func (f *CascadeDeleteTestFramework) detectOrphanedResources(
 	ctx context.Context, db *sql.DB, scenario CascadeTestScenario,
-) []OrphanedResource {
+) ([]OrphanedResource, error) {
 	var orphans []OrphanedResource
 
-	// Check for orphaned records in dependent tables
 	for _, obj := range scenario.DependentObjects {
-		if obj.Type == "table" {
-			tableOrphans := f.detectOrphanedRecords(ctx, db, obj)
-			orphans = append(orphans, tableOrphans...)
+		if obj.Type != "table" {
+			continue
 		}
+		tableOrphans, err := f.detectOrphanedRecords(ctx, db, obj)
+		if err != nil {
+			return nil, err
+		}
+		orphans = append(orphans, tableOrphans...)
 	}
 
-	return orphans
+	return orphans, nil
 }
 
+// detectOrphanedRecords counts, for each foreign key on obj that matches
+// obj.Dependencies, the rows whose non-NULL key has no parent row. Any
+// catalog, query-building or count error is returned with the table and
+// constraint named.
 func (f *CascadeDeleteTestFramework) detectOrphanedRecords(
 	ctx context.Context, db *sql.DB, obj ObjectInfo,
-) []OrphanedResource {
+) ([]OrphanedResource, error) {
 	var orphans []OrphanedResource
 
 	qualifier := objectQualifier(f.ProviderType, obj.SchemaName, obj.DatabaseName)
 	relations, err := f.loadTableForeignKeys(ctx, db, qualifier, obj.Name)
 	if err != nil {
-		return orphans
+		return nil, fmt.Errorf("orphan check on %s.%s: %w", qualifier, obj.Name, err)
 	}
 
 	for _, rel := range relations {
@@ -456,31 +489,36 @@ func (f *CascadeDeleteTestFramework) detectOrphanedRecords(
 			continue
 		}
 
-		query, err := buildOrphanCountQuery(rel)
+		query, err := buildOrphanCountQuery(f.ProviderType, rel)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("orphan check on %s.%s: %w", qualifier, obj.Name, err)
 		}
 
 		var orphanCount int
-		if err := db.QueryRowContext(ctx, query).Scan(&orphanCount); err == nil && orphanCount > 0 {
-			orphan := OrphanedResource{
-				Type:           obj.Type,
-				Name:           obj.Name,
-				DatabaseName:   obj.DatabaseName,
-				SchemaName:     obj.SchemaName,
-				ParentType:     "table",
-				ParentName:     rel.ParentTable,
-				OrphanedCount:  orphanCount,
-				OrphanedSince:  time.Now(),
-				Severity:       f.calculateOrphanSeverity(orphanCount, obj.Type),
-				CleanupAction:  f.suggestCleanupAction(obj.Type, orphanCount),
-				CanAutoCleanup: f.canAutoCleanup(obj.Type),
-			}
-			orphans = append(orphans, orphan)
+		if err := db.QueryRowContext(ctx, query).Scan(&orphanCount); err != nil {
+			return nil, fmt.Errorf("orphan check on %s.%s, foreign key %s: %w",
+				qualifier, obj.Name, rel.ConstraintName, err)
 		}
+		if orphanCount == 0 {
+			continue
+		}
+
+		orphans = append(orphans, OrphanedResource{
+			Type:           obj.Type,
+			Name:           obj.Name,
+			DatabaseName:   obj.DatabaseName,
+			SchemaName:     obj.SchemaName,
+			ParentType:     "table",
+			ParentName:     rel.ParentSchema + "." + rel.ParentTable,
+			OrphanedCount:  orphanCount,
+			OrphanedSince:  time.Now(),
+			Severity:       f.calculateOrphanSeverity(orphanCount, obj.Type),
+			CleanupAction:  f.suggestCleanupAction(obj.Type, orphanCount),
+			CanAutoCleanup: f.canAutoCleanup(obj.Type),
+		})
 	}
 
-	return orphans
+	return orphans, nil
 }
 
 func (f *CascadeDeleteTestFramework) checkIntegrityViolations(ctx context.Context, db *sql.DB, scenario CascadeTestScenario) []IntegrityViolation {
@@ -597,14 +635,51 @@ func (f *CascadeDeleteTestFramework) cleanupTestEnvironment(ctx context.Context,
 	return nil
 }
 
-func (f *CascadeDeleteTestFramework) testReferentialIntegrity(ctx context.Context, db *sql.DB) []IntegrityViolation {
-	var violations []IntegrityViolation
+func (f *CascadeDeleteTestFramework) testReferentialIntegrity(
+	ctx context.Context, db *sql.DB,
+) ([]IntegrityViolation, error) {
+	relations, err := f.loadAllForeignKeys(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 
-	// Test various referential integrity scenarios
-	// This would include trying to insert invalid foreign keys,
-	// checking for orphaned records, etc.
+	violations := make([]IntegrityViolation, 0, len(relations))
+	for _, rel := range relations {
+		query, err := buildOrphanCountQuery(f.ProviderType, rel)
+		if err != nil {
+			return nil, fmt.Errorf("build integrity query for %s: %w", rel.ConstraintName, err)
+		}
 
-	return violations
+		var orphanCount int
+		if err := db.QueryRowContext(ctx, query).Scan(&orphanCount); err != nil {
+			return nil, fmt.Errorf("check foreign key %s: %w", rel.ConstraintName, err)
+		}
+		if orphanCount == 0 {
+			continue
+		}
+
+		childQualified := rel.ChildSchema + "." + rel.ChildTable
+		parentQualified := rel.ParentSchema + "." + rel.ParentTable
+		violations = append(violations, IntegrityViolation{
+			Type: "orphaned_foreign_key",
+			Description: fmt.Sprintf(
+				"Foreign key %s on %s(%s) referencing %s(%s) has %d orphaned row(s)",
+				rel.ConstraintName,
+				childQualified,
+				strings.Join(rel.ChildColumns, ", "),
+				parentQualified,
+				strings.Join(rel.ParentColumns, ", "),
+				orphanCount,
+			),
+			AffectedObjects:   []string{childQualified, parentQualified},
+			Severity:          f.calculateOrphanSeverity(orphanCount, "table"),
+			DetectedAt:        time.Now(),
+			RecommendedAction: f.suggestCleanupAction("table", orphanCount),
+			CanAutoResolve:    false,
+		})
+	}
+
+	return violations, nil
 }
 
 func (f *CascadeDeleteTestFramework) updateMetrics(result CascadeDeleteTestResult) {
