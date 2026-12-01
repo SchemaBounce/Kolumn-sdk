@@ -170,7 +170,7 @@ func (f *BackupIntegrityFramework) BackupObject(ctx context.Context, db *sql.DB,
 
 	// Get data checksum and row count for tables
 	if objRef.Type == "table" {
-		checksum, rowCount, dataSize, err := f.getTableDataInfo(db, objRef)
+		checksum, rowCount, dataSize, err := f.getTableDataInfoContext(ctx, db, objRef)
 		if err != nil {
 			backup.ValidationErrors = append(backup.ValidationErrors, fmt.Sprintf("Data info error: %v", err))
 		} else {
@@ -515,6 +515,12 @@ func (f *BackupIntegrityFramework) getMySQLDefinition(db *sql.DB, objRef ObjectR
 }
 
 func (f *BackupIntegrityFramework) getTableDataInfo(db *sql.DB, objRef ObjectReference) (string, int64, int64, error) {
+	return f.getTableDataInfoContext(context.Background(), db, objRef)
+}
+
+func (f *BackupIntegrityFramework) getTableDataInfoContext(
+	ctx context.Context, db *sql.DB, objRef ObjectReference,
+) (string, int64, int64, error) {
 	var checksum string
 	var rowCount, dataSize int64
 
@@ -525,20 +531,9 @@ func (f *BackupIntegrityFramework) getTableDataInfo(db *sql.DB, objRef ObjectRef
 			return "", 0, 0, err
 		}
 
-		// Get row count
-		countQuery := fmt.Sprintf("SELECT COUNT(*) FROM %s", name) // #nosec G201 -- name is validated by qualifiedSQLName
-		err = db.QueryRow(countQuery).Scan(&rowCount)
+		checksum, rowCount, err = postgresTableDataInfo(ctx, db, name)
 		if err != nil {
 			return "", 0, 0, err
-		}
-
-		var checksumResult sql.NullString
-		err = db.QueryRow(postgresChecksumQuery(name)).Scan(&checksumResult)
-		if err != nil {
-			return "", 0, 0, fmt.Errorf("checksum %s: %w", name, err)
-		}
-		if checksumResult.Valid {
-			checksum = checksumResult.String
 		}
 
 	case "mysql":
@@ -569,26 +564,82 @@ func (f *BackupIntegrityFramework) getTableDataInfo(db *sql.DB, objRef ObjectRef
 	return checksum, rowCount, dataSize, nil
 }
 
-// postgresChecksumQuery returns the query that fingerprints the rows of the
-// PostgreSQL table name, which the caller has validated with
-// qualifiedSQLName. Every reference to the table after FROM goes through the
-// alias t: once a table is aliased, PostgreSQL rejects its own name as
-// "invalid reference to FROM-clause entry".
+// postgresChecksumSessionSettings pins every PostgreSQL session parameter
+// that affects CAST((t.*) AS text) formatting so two sessions with different
+// client settings produce the exact same table checksum. Each statement uses
+// SET LOCAL inside a read-only transaction, so the caller's session settings
+// are never mutated.
+var postgresChecksumSessionSettings = []string{
+	"SET LOCAL DateStyle = 'ISO, MDY'",
+	"SET LOCAL TimeZone = 'UTC'",
+	"SET LOCAL IntervalStyle = 'postgres'",
+	"SET LOCAL extra_float_digits = 3",
+	"SET LOCAL bytea_output = 'hex'",
+}
+
+// postgresTableDataInfo computes a consistent, session-independent checksum
+// and row count for the validated PostgreSQL table name inside a single
+// REPEATABLE READ read-only transaction.
+func postgresTableDataInfo(
+	ctx context.Context, db *sql.DB, name string,
+) (checksum string, rowCount int64, err error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return "", 0, fmt.Errorf("begin checksum transaction for %s: %w", name, err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && err == nil {
+			err = fmt.Errorf("rollback checksum transaction for %s: %w", name, rbErr)
+		}
+	}()
+
+	for _, stmt := range postgresChecksumSessionSettings {
+		if _, err = tx.ExecContext(ctx, stmt); err != nil {
+			return "", 0, fmt.Errorf("pin session settings for %s (%s): %w", name, stmt, err)
+		}
+	}
+
+	var checksumResult sql.NullString
+	if err = tx.QueryRowContext(ctx, postgresChecksumQuery(name)).Scan(&rowCount, &checksumResult); err != nil {
+		return "", 0, fmt.Errorf("checksum %s: %w", name, err)
+	}
+	if !checksumResult.Valid {
+		return "", 0, fmt.Errorf("checksum %s: query returned NULL checksum", name)
+	}
+	return checksumResult.String, rowCount, nil
+}
+
+// postgresChecksumQuery returns a single-pass, O(1)-memory query that returns
+// (row_count, checksum) for the PostgreSQL table name, which the caller has
+// validated with qualifiedSQLName. Every reference to the table after FROM
+// goes through the alias t: once a table is aliased, PostgreSQL rejects its
+// own name as "invalid reference to FROM-clause entry".
 //
-// The rows are ordered by their own hash rather than by ctid, so the checksum
-// depends only on the table's contents: VACUUM FULL, CLUSTER and updates that
-// move rows do not change it. Identical rows hash identically, so ties in the
-// ordering cannot change the result either.
-//
-// string_agg over no rows is NULL, so an empty table would get no checksum and
-// fail validation as "Missing data checksum". COALESCE gives it the md5 of the
-// empty string, which no non-empty table can produce: their aggregated string
-// is never empty.
+// Each row's 128-bit md5 digest is combined using order-independent scalar
+// aggregates: four arbitrary-precision numeric SUMs over the 32-bit unsigned
+// chunks (so duplicate rows never cancel out, unlike pure XOR) plus two 64-bit
+// bit_xor accumulators and COUNT(*). Because no string_agg is built, memory
+// stays O(1) and the query never hits PostgreSQL's 1 GB field limit on large
+// tables (~33M+ rows). An empty table yields a deterministic non-NULL md5
+// over the zeroed accumulators and row count 0.
 func postgresChecksumQuery(name string) string {
 	// #nosec G201 -- name is validated by qualifiedSQLName
 	return fmt.Sprintf(`
-			SELECT COALESCE(md5(string_agg(md5(CAST((t.*) AS text)), '' ORDER BY md5(CAST((t.*) AS text)))), md5(''))
-			FROM %s t`, name)
+		SELECT
+			COUNT(*),
+			md5(
+				COUNT(*)::text || ':' ||
+				COALESCE(SUM(('x00000000' || substr(h, 1, 8))::bit(64)::bigint), 0)::text || ':' ||
+				COALESCE(SUM(('x00000000' || substr(h, 9, 8))::bit(64)::bigint), 0)::text || ':' ||
+				COALESCE(SUM(('x00000000' || substr(h, 17, 8))::bit(64)::bigint), 0)::text || ':' ||
+				COALESCE(SUM(('x00000000' || substr(h, 25, 8))::bit(64)::bigint), 0)::text || ':' ||
+				COALESCE(bit_xor(('x' || substr(h, 1, 16))::bit(64)::bigint), 0)::text || ':' ||
+				COALESCE(bit_xor(('x' || substr(h, 17, 16))::bit(64)::bigint), 0)::text
+			)
+		FROM (SELECT md5(CAST((t.*) AS text)) AS h FROM %s t) sub`, name)
 }
 
 func (f *BackupIntegrityFramework) getObjectDependencies(db *sql.DB, objRef ObjectReference) ([]string, error) {
