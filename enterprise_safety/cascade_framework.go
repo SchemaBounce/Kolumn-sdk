@@ -234,8 +234,13 @@ func (f *CascadeDeleteTestFramework) RunOrphanDetectionTest(ctx context.Context,
 	return result
 }
 
-// RunReferentialIntegrityTest tests referential integrity constraints
-func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(ctx context.Context, db *sql.DB) CascadeDeleteTestResult {
+// RunReferentialIntegrityTest checks every foreign key in the database catalog
+// for orphaned child rows whose non-NULL foreign key values have no matching
+// parent row. It fails closed whenever the database connection is nil, the
+// provider is unsupported, or any catalog/integrity query errors.
+func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(
+	ctx context.Context, db *sql.DB,
+) CascadeDeleteTestResult {
 	result := CascadeDeleteTestResult{
 		TestName:     "Referential Integrity Test",
 		TestType:     "referential_integrity",
@@ -250,8 +255,13 @@ func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(ctx context.Con
 		f.updateMetrics(result)
 	}()
 
-	// Test various referential integrity scenarios
-	violations := f.testReferentialIntegrity(ctx, db)
+	violations, err := f.testReferentialIntegrity(ctx, db)
+	if err != nil {
+		result.Success = false
+		result.Error = fmt.Sprintf("referential integrity check failed: %v", err)
+		return result
+	}
+
 	result.IntegrityViolations = violations
 	result.Success = len(violations) == 0
 
@@ -627,14 +637,51 @@ func (f *CascadeDeleteTestFramework) cleanupTestEnvironment(ctx context.Context,
 	return nil
 }
 
-func (f *CascadeDeleteTestFramework) testReferentialIntegrity(ctx context.Context, db *sql.DB) []IntegrityViolation {
-	var violations []IntegrityViolation
+func (f *CascadeDeleteTestFramework) testReferentialIntegrity(
+	ctx context.Context, db *sql.DB,
+) ([]IntegrityViolation, error) {
+	relations, err := f.loadAllForeignKeys(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 
-	// Test various referential integrity scenarios
-	// This would include trying to insert invalid foreign keys,
-	// checking for orphaned records, etc.
+	violations := make([]IntegrityViolation, 0, len(relations))
+	for _, rel := range relations {
+		query, err := buildOrphanCountQuery(rel)
+		if err != nil {
+			return nil, fmt.Errorf("build integrity query for %s: %w", rel.ConstraintName, err)
+		}
 
-	return violations
+		var orphanCount int
+		if err := db.QueryRowContext(ctx, query).Scan(&orphanCount); err != nil {
+			return nil, fmt.Errorf("check foreign key %s: %w", rel.ConstraintName, err)
+		}
+		if orphanCount == 0 {
+			continue
+		}
+
+		childQualified := rel.ChildSchema + "." + rel.ChildTable
+		parentQualified := rel.ParentSchema + "." + rel.ParentTable
+		violations = append(violations, IntegrityViolation{
+			Type: "orphaned_foreign_key",
+			Description: fmt.Sprintf(
+				"Foreign key %s on %s(%s) referencing %s(%s) has %d orphaned row(s)",
+				rel.ConstraintName,
+				childQualified,
+				strings.Join(rel.ChildColumns, ", "),
+				parentQualified,
+				strings.Join(rel.ParentColumns, ", "),
+				orphanCount,
+			),
+			AffectedObjects:   []string{childQualified, parentQualified},
+			Severity:          f.calculateOrphanSeverity(orphanCount, "table"),
+			DetectedAt:        time.Now(),
+			RecommendedAction: f.suggestCleanupAction("table", orphanCount),
+			CanAutoResolve:    false,
+		})
+	}
+
+	return violations, nil
 }
 
 func (f *CascadeDeleteTestFramework) updateMetrics(result CascadeDeleteTestResult) {
@@ -656,25 +703,27 @@ func (f *CascadeDeleteTestFramework) updateMetrics(result CascadeDeleteTestResul
 }
 
 func (f *CascadeDeleteTestFramework) calculateOrphanSeverity(count int, objectType string) string {
-	if count == 0 {
+	switch {
+	case count == 0:
 		return "NONE"
-	} else if count < 10 {
+	case count < 10:
 		return "LOW"
-	} else if count < 100 {
+	case count < 100:
 		return "MEDIUM"
-	} else if count < 1000 {
+	case count < 1000:
 		return "HIGH"
-	} else {
+	default:
 		return "CRITICAL"
 	}
 }
 
 func (f *CascadeDeleteTestFramework) suggestCleanupAction(objectType string, count int) string {
-	if count == 0 {
+	switch {
+	case count == 0:
 		return "No action needed"
-	} else if count < 10 {
+	case count < 10:
 		return "Manual cleanup recommended"
-	} else {
+	default:
 		return "Automated cleanup required"
 	}
 }
