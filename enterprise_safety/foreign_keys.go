@@ -75,8 +75,12 @@ JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS cols(child_attnum, p
 JOIN pg_attribute ca ON ca.attrelid = c.conrelid AND ca.attnum = cols.child_attnum
 JOIN pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = cols.parent_attnum
 WHERE c.contype = 'f'
-  AND cn.nspname = $1
+  AND cn.nspname = COALESCE(NULLIF($1, ''), current_schema())
   AND ct.relname = $2
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_constraint pc
+    WHERE pc.oid = c.conparentid AND pc.conrelid = c.conrelid
+  )
 ORDER BY cn.nspname, ct.relname, c.conname, cols.ord`
 
 const mysqlTableForeignKeysQuery = `
@@ -90,7 +94,7 @@ SELECT
 	referenced_column_name
 FROM information_schema.key_column_usage
 WHERE referenced_table_name IS NOT NULL
-  AND table_schema = ?
+  AND table_schema = COALESCE(NULLIF(?, ''), DATABASE())
   AND table_name = ?
 ORDER BY table_schema, table_name, constraint_name, ordinal_position`
 
@@ -119,29 +123,63 @@ func (f *CascadeDeleteTestFramework) loadAllForeignKeys(
 	return queryForeignKeyRelations(ctx, db, query)
 }
 
+// pgTableExistsQuery and mysqlTableExistsQuery answer 1 when the table
+// exists, so a misspelt or missing table is an error rather than a table
+// with no foreign keys. An empty schema means the connection's current one.
+const pgTableExistsQuery = `
+SELECT CASE WHEN EXISTS (
+  SELECT 1 FROM pg_class t
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+  WHERE n.nspname = COALESCE(NULLIF($1, ''), current_schema())
+    AND t.relname = $2
+    AND t.relkind IN ('r', 'p')
+) THEN 1 ELSE 0 END`
+
+const mysqlTableExistsQuery = `
+SELECT CASE WHEN EXISTS (
+  SELECT 1 FROM information_schema.tables
+  WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE())
+    AND table_name = ?
+    AND table_type = 'BASE TABLE'
+) THEN 1 ELSE 0 END`
+
 // loadTableForeignKeys discovers the foreign key constraints defined on one
 // table from the database catalog for the framework's provider. The qualifier is
-// the PostgreSQL schema or MySQL database. Both names are sent as bound
-// parameters and matched against the stored names, so they are never written
-// into SQL text.
+// the PostgreSQL schema or MySQL database; empty means the connection's
+// current schema or database. Both names are sent as bound parameters and
+// matched against the stored names, so they are never written into SQL text.
+//
+// It returns an error when the table does not exist. On PostgreSQL it leaves
+// out the copies of a foreign key that PostgreSQL adds for each partition of
+// a partitioned parent table: counted against one partition, every child row
+// pointing into another partition would look orphaned. A partition's own
+// copy of its parent table's foreign key is kept.
 func (f *CascadeDeleteTestFramework) loadTableForeignKeys(
 	ctx context.Context, db *sql.DB, qualifier, table string,
 ) ([]foreignKeyRelation, error) {
 	if db == nil {
 		return nil, errors.New("load table foreign keys: database connection is nil")
 	}
-	if qualifier == "" || table == "" {
-		return nil, fmt.Errorf("load table foreign keys: empty schema or table name (%q.%q)", qualifier, table)
+	if table == "" {
+		return nil, errors.New("load table foreign keys: empty table name")
 	}
 
-	var query string
+	var query, existsQuery string
 	switch f.ProviderType {
 	case "postgres":
-		query = pgTableForeignKeysQuery
+		query, existsQuery = pgTableForeignKeysQuery, pgTableExistsQuery
 	case "mysql":
-		query = mysqlTableForeignKeysQuery
+		query, existsQuery = mysqlTableForeignKeysQuery, mysqlTableExistsQuery
 	default:
 		return nil, fmt.Errorf("load table foreign keys: unsupported provider %q", f.ProviderType)
+	}
+
+	var exists int
+	if err := db.QueryRowContext(ctx, existsQuery, qualifier, table).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("load table foreign keys: look up table: %w", err)
+	}
+	if exists == 0 {
+		return nil, errors.New("load table foreign keys: table not found")
 	}
 
 	return queryForeignKeyRelations(ctx, db, query, qualifier, table)
@@ -285,20 +323,44 @@ func buildOrphanCountQuery(providerType string, rel foreignKeyRelation) (string,
 	), nil
 }
 
-// foreignKeyMatchesDependencies reports whether rel references any of the
-// dependency names listed on an ObjectInfo. When dependencies is empty, every
-// foreign key on the table matches.
-func foreignKeyMatchesDependencies(rel foreignKeyRelation, dependencies []string) bool {
+// foreignKeyMatchesDependency reports whether rel's parent table is the one
+// dependency names. A dependency may name the parent as "table",
+// "schema.table" or "table.<table>"; the match is exact.
+func foreignKeyMatchesDependency(rel foreignKeyRelation, dependency string) bool {
+	dep := strings.TrimSpace(dependency)
+	return dep == rel.ParentTable ||
+		dep == rel.ParentSchema+"."+rel.ParentTable ||
+		dep == "table."+rel.ParentTable
+}
+
+// selectDependencyForeignKeys returns the relations to check for orphans.
+// With no dependencies, that is every relation. Otherwise it is the relations
+// whose parent a dependency names, and every dependency that names no
+// relation is returned in unmatched: such a dependency cannot be checked, and
+// skipping it silently would report its orphans as none.
+func selectDependencyForeignKeys(
+	relations []foreignKeyRelation, dependencies []string,
+) (selected []foreignKeyRelation, unmatched []string) {
 	if len(dependencies) == 0 {
-		return true
+		return relations, nil
 	}
-	qualified := rel.ParentSchema + "." + rel.ParentTable
-	typed := "table." + rel.ParentTable
-	for _, dep := range dependencies {
-		trimmed := strings.TrimSpace(dep)
-		if trimmed == rel.ParentTable || trimmed == qualified || trimmed == typed {
-			return true
+	matched := make([]bool, len(dependencies))
+	for _, rel := range relations {
+		hit := false
+		for i, dep := range dependencies {
+			if foreignKeyMatchesDependency(rel, dep) {
+				matched[i] = true
+				hit = true
+			}
+		}
+		if hit {
+			selected = append(selected, rel)
 		}
 	}
-	return false
+	for i, ok := range matched {
+		if !ok {
+			unmatched = append(unmatched, dependencies[i])
+		}
+	}
+	return selected, unmatched
 }

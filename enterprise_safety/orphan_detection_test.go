@@ -92,8 +92,9 @@ func TestDetectOrphanedRecordsUsesCatalogNotHardcodedComments(t *testing.T) {
 			}
 
 			stmts := queries(rec.statements())
-			if len(stmts) != 2 {
-				t.Fatalf("%s: executed %d queries (%q), want 2 (catalog + count)", provider, len(stmts), stmts)
+			if len(stmts) != 3 {
+				t.Fatalf("%s: executed %d queries (%q), want 3 (table exists, catalog, count)",
+					provider, len(stmts), stmts)
 			}
 			q := `"`
 			if provider == "mysql" {
@@ -103,8 +104,8 @@ func TestDetectOrphanedRecordsUsesCatalogNotHardcodedComments(t *testing.T) {
 				`WHERE c."tenant_id" IS NOT NULL AND c."invoice_id" IS NOT NULL `+
 				`AND NOT EXISTS (SELECT 1 FROM "billing"."invoices" p `+
 				`WHERE p."tenant_id" = c."tenant_id" AND p."id" = c."invoice_id")`, `"`, q)
-			if stmts[1] != wantCount {
-				t.Errorf("%s: orphan count query =\n%s\nwant\n%s", provider, stmts[1], wantCount)
+			if stmts[2] != wantCount {
+				t.Errorf("%s: orphan count query =\n%s\nwant\n%s", provider, stmts[2], wantCount)
 			}
 		})
 	}
@@ -195,6 +196,9 @@ func TestDetectOrphanedRecordsReportsFailures(t *testing.T) {
 			db, rec := newRecordingDB(t)
 			rec.queryErr = tc.queryErr
 			rec.queryRows = func(query string) driver.Rows {
+				if strings.Contains(query, "CASE WHEN EXISTS") {
+					return tableExistsRows(1)
+				}
 				if strings.Contains(query, "pg_constraint") && tc.catalog != nil {
 					return tc.catalog
 				}
@@ -239,5 +243,137 @@ func TestRunCascadeDeleteTestFailsWhenOrphanCheckFails(t *testing.T) {
 	}
 	if !strings.Contains(res.Error, "Orphan detection failed") || !strings.Contains(res.Error, "permission denied") {
 		t.Errorf("Error = %q, want the orphan detection failure and its cause", res.Error)
+	}
+}
+
+// tableExistsRows answers the table-exists lookup: 1 when the table exists.
+func tableExistsRows(n int64) driver.Rows {
+	return &tableRows{cols: []string{"exists"}, rows: [][]driver.Value{{n}}}
+}
+
+// TestDetectOrphanedRecordsRefusesUncheckableDependencies verifies that a
+// dependency the check cannot match, because the table declares no foreign key
+// to it or because it is spelled in a form the matcher does not accept, is an
+// error naming the dependency, and that no orphan count runs.
+func TestDetectOrphanedRecordsRefusesUncheckableDependencies(t *testing.T) {
+	t.Parallel()
+
+	fk := []driver.Value{"fk_comments_posts", "public", "comments", "post_id", "public", "posts", "id"}
+	tests := []struct {
+		name    string
+		catalog [][]driver.Value
+		deps    []string
+		want    string
+	}{
+		{name: "no foreign key declared", deps: []string{"posts"}, want: `["posts"]`},
+		{name: "different case", catalog: [][]driver.Value{fk}, deps: []string{"Posts"}, want: `["Posts"]`},
+		{
+			name:    "typed form",
+			catalog: [][]driver.Value{fk},
+			deps:    []string{"table:public.posts"},
+			want:    `["table:public.posts"]`,
+		},
+		{
+			name:    "one of two unmatched",
+			catalog: [][]driver.Value{fk},
+			deps:    []string{"posts", "authors"},
+			want:    `["authors"]`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db, rec := newRecordingDB(t)
+			rec.queryRows = func(query string) driver.Rows {
+				switch {
+				case strings.Contains(query, "CASE WHEN EXISTS"):
+					return tableExistsRows(1)
+				case strings.Contains(query, "pg_constraint"):
+					return &tableRows{cols: []string{"a", "b", "c", "d", "e", "f", "g"}, rows: tc.catalog}
+				}
+				return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(9)}}}
+			}
+
+			fw := NewCascadeDeleteTestFramework("postgres")
+			orphans, err := fw.detectOrphanedRecords(context.Background(), db, ObjectInfo{
+				Type: "table", SchemaName: "public", Name: "comments", Dependencies: tc.deps,
+			})
+			if err == nil {
+				t.Fatalf("detectOrphanedRecords = %+v, nil; want an error for dependencies %q", orphans, tc.deps)
+			}
+			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "public.comments") {
+				t.Errorf("error = %q, want it to name public.comments and %s", err, tc.want)
+			}
+			for _, q := range queries(rec.statements()) {
+				if strings.Contains(q, "SELECT COUNT(*)") {
+					t.Errorf("ran an orphan count although a dependency could not be checked: %s", q)
+				}
+			}
+		})
+	}
+}
+
+// TestDetectOrphanedRecordsMissingTable verifies that a table that does not
+// exist is an error, not a table with no foreign keys and so no orphans.
+func TestDetectOrphanedRecordsMissingTable(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	rec.queryRows = func(query string) driver.Rows {
+		if strings.Contains(query, "CASE WHEN EXISTS") {
+			return tableExistsRows(0)
+		}
+		return &tableRows{cols: []string{"a", "b", "c", "d", "e", "f", "g"}}
+	}
+
+	_, err := NewCascadeDeleteTestFramework("postgres").detectOrphanedRecords(context.Background(), db,
+		ObjectInfo{Type: "table", SchemaName: "public", Name: "commnets"})
+	if err == nil || !strings.Contains(err.Error(), "table not found") {
+		t.Fatalf("error = %v, want table not found", err)
+	}
+	if got := len(rec.statements()); got != 1 {
+		t.Errorf("executed %d statements, want only the table lookup", got)
+	}
+}
+
+// TestDetectOrphanedRecordsEmptySchemaUsesCurrentSchema verifies that an
+// empty SchemaName (PostgreSQL) or DatabaseName (MySQL) is sent as an empty
+// parameter, which the catalog queries resolve to the connection's current
+// schema or database, instead of being refused.
+func TestDetectOrphanedRecordsEmptySchemaUsesCurrentSchema(t *testing.T) {
+	t.Parallel()
+	for _, provider := range []string{"postgres", "mysql"} {
+		t.Run(provider, func(t *testing.T) {
+			t.Parallel()
+			db, rec := newRecordingDB(t)
+			rec.queryRows = func(query string) driver.Rows {
+				if strings.Contains(query, "CASE WHEN EXISTS") {
+					return tableExistsRows(1)
+				}
+				return &tableRows{cols: []string{"a", "b", "c", "d", "e", "f", "g"}}
+			}
+
+			_, err := NewCascadeDeleteTestFramework(provider).detectOrphanedRecords(context.Background(), db,
+				ObjectInfo{Type: "table", Name: "comments"})
+			if err != nil {
+				t.Fatalf("detectOrphanedRecords error = %v, want the current schema to be used", err)
+			}
+			for _, q := range queries(rec.statements()) {
+				if !strings.Contains(q, "COALESCE(NULLIF(") {
+					t.Errorf("catalog query does not default an empty schema:\n%s", q)
+				}
+			}
+		})
+	}
+}
+
+// TestTableForeignKeysQuerySkipsReferencedPartitionCopies pins the filter
+// that leaves out the foreign key copies PostgreSQL adds for each partition of
+// a partitioned parent table. Counted against one partition, every child row
+// pointing into another partition would look orphaned.
+func TestTableForeignKeysQuerySkipsReferencedPartitionCopies(t *testing.T) {
+	t.Parallel()
+	want := "WHERE pc.oid = c.conparentid AND pc.conrelid = c.conrelid"
+	if !strings.Contains(pgTableForeignKeysQuery, want) {
+		t.Errorf("pgTableForeignKeysQuery lacks the partition-copy filter %q", want)
 	}
 }

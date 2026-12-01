@@ -472,7 +472,8 @@ func (f *CascadeDeleteTestFramework) detectOrphanedResources(
 // detectOrphanedRecords counts, for each foreign key on obj that matches
 // obj.Dependencies, the rows whose non-NULL key has no parent row. Any
 // catalog, query-building or count error is returned with the table and
-// constraint named.
+// constraint named, and so is a missing table or a dependency that matches
+// no foreign key. An empty schema or database means the connection's own.
 func (f *CascadeDeleteTestFramework) detectOrphanedRecords(
 	ctx context.Context, db *sql.DB, obj ObjectInfo,
 ) ([]OrphanedResource, error) {
@@ -484,11 +485,15 @@ func (f *CascadeDeleteTestFramework) detectOrphanedRecords(
 		return nil, fmt.Errorf("orphan check on %s.%s: %w", qualifier, obj.Name, err)
 	}
 
-	for _, rel := range relations {
-		if !foreignKeyMatchesDependencies(rel, obj.Dependencies) {
-			continue
-		}
+	selected, unmatched := selectDependencyForeignKeys(relations, obj.Dependencies)
+	if len(unmatched) > 0 {
+		return nil, fmt.Errorf(
+			"orphan check on %s.%s: dependencies %q match no foreign key on the table, so they cannot be "+
+				"checked (declare the foreign key, or name the parent as table, schema.table or table.<table>)",
+			qualifier, obj.Name, unmatched)
+	}
 
+	for _, rel := range selected {
 		query, err := buildOrphanCountQuery(f.ProviderType, rel)
 		if err != nil {
 			return nil, fmt.Errorf("orphan check on %s.%s: %w", qualifier, obj.Name, err)
