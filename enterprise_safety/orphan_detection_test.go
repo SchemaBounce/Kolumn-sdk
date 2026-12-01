@@ -335,11 +335,11 @@ func TestDetectOrphanedRecordsMissingTable(t *testing.T) {
 	}
 }
 
-// TestDetectOrphanedRecordsEmptySchemaUsesCurrentSchema verifies that an
-// empty SchemaName (PostgreSQL) or DatabaseName (MySQL) is sent as an empty
-// parameter, which the catalog queries resolve to the connection's current
-// schema or database, instead of being refused.
-func TestDetectOrphanedRecordsEmptySchemaUsesCurrentSchema(t *testing.T) {
+// TestDetectOrphanedRecordsEmptySchemaUsesSearchPath verifies that an empty
+// SchemaName (PostgreSQL) resolves through the full search_path via
+// pg_table_is_visible, an empty DatabaseName (MySQL) resolves through
+// DATABASE(), and an error on an unqualified table never prints a leading dot.
+func TestDetectOrphanedRecordsEmptySchemaUsesSearchPath(t *testing.T) {
 	t.Parallel()
 	for _, provider := range []string{"postgres", "mysql"} {
 		t.Run(provider, func(t *testing.T) {
@@ -355,14 +355,232 @@ func TestDetectOrphanedRecordsEmptySchemaUsesCurrentSchema(t *testing.T) {
 			_, err := NewCascadeDeleteTestFramework(provider).detectOrphanedRecords(context.Background(), db,
 				ObjectInfo{Type: "table", Name: "comments"})
 			if err != nil {
-				t.Fatalf("detectOrphanedRecords error = %v, want the current schema to be used", err)
+				t.Fatalf("detectOrphanedRecords error = %v, want empty schema resolution to succeed", err)
+			}
+			wantToken := "pg_table_is_visible("
+			if provider == "mysql" {
+				wantToken = "COALESCE(NULLIF("
 			}
 			for _, q := range queries(rec.statements()) {
-				if !strings.Contains(q, "COALESCE(NULLIF(") {
-					t.Errorf("catalog query does not default an empty schema:\n%s", q)
+				if !strings.Contains(q, wantToken) {
+					t.Errorf("%s catalog query lacks %q:\n%s", provider, wantToken, q)
 				}
 			}
 		})
+	}
+
+	t.Run("missing unqualified table has no leading dot in error", func(t *testing.T) {
+		t.Parallel()
+		db, rec := newRecordingDB(t)
+		rec.queryRows = func(query string) driver.Rows {
+			if strings.Contains(query, "CASE WHEN EXISTS") {
+				return tableExistsRows(0)
+			}
+			return &tableRows{cols: []string{"a", "b", "c", "d", "e", "f", "g"}}
+		}
+		_, err := NewCascadeDeleteTestFramework("postgres").detectOrphanedRecords(context.Background(), db,
+			ObjectInfo{Type: "table", Name: "comments"})
+		if err == nil {
+			t.Fatal("expected table not found error")
+		}
+		if strings.Contains(err.Error(), ".comments") || !strings.Contains(err.Error(), "orphan check on comments:") {
+			t.Errorf("error = %q, want 'orphan check on comments:' without leading dot", err)
+		}
+	})
+}
+
+// TestRunCascadeDeleteTestDetectsOrphansAfterDroppedParent verifies the core
+// cascade DDL flow: foreign keys are snapshotted BEFORE DROP TABLE CASCADE
+// removes them, unrelated foreign keys are ignored when Dependencies is empty,
+// and after the parent is dropped every child row with a non-NULL key is
+// counted as an orphan.
+func TestRunCascadeDeleteTestDetectsOrphansAfterDroppedParent(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	rec.queryRows = func(query string) driver.Rows {
+		stmts := rec.statements()
+		dropped := false
+		for _, s := range stmts {
+			if strings.HasPrefix(s.query, "DROP TABLE") {
+				dropped = true
+				break
+			}
+		}
+		last := stmts[len(stmts)-1]
+		switch {
+		case strings.Contains(query, "CASE WHEN EXISTS"):
+			if dropped && len(last.args) == 2 && last.args[1] == "invoices" {
+				return tableExistsRows(0) // parent dropped by CASCADE
+			}
+			return tableExistsRows(1)
+		case strings.Contains(query, "pg_constraint"):
+			if dropped {
+				// DROP TABLE ... CASCADE already removed the FK constraint.
+				return &tableRows{cols: []string{"conname", "cs", "ct", "cc", "ps", "pt", "pc"}}
+			}
+			return &tableRows{
+				cols: []string{"conname", "cs", "ct", "cc", "ps", "pt", "pc"},
+				rows: [][]driver.Value{
+					{
+						"invoice_lines_invoice_id_fkey", "billing", "invoice_lines",
+						"invoice_id", "billing", "invoices", "id",
+					},
+					{
+						"invoice_lines_product_id_fkey", "billing", "invoice_lines",
+						"product_id", "catalog", "products", "id",
+					},
+				},
+			}
+		case strings.Contains(query, `FROM "billing"."invoice_lines" c WHERE`):
+			return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(2)}}}
+		default:
+			return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(3)}}}
+		}
+	}
+
+	fw := NewCascadeDeleteTestFramework("postgres")
+	res := fw.RunCascadeDeleteTest(context.Background(), db, CascadeTestScenario{
+		Name:          "drop invoices cascade",
+		PrimaryObject: ObjectInfo{Type: "table", SchemaName: "billing", Name: "invoices"},
+		DependentObjects: []ObjectInfo{
+			{Type: "table", SchemaName: "billing", Name: "invoice_lines"},
+		},
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected Error = %q", res.Error)
+	}
+	if len(res.OrphanedResources) != 1 {
+		t.Fatalf("OrphanedResources = %+v, want 1 (only billing.invoices, not catalog.products)", res.OrphanedResources)
+	}
+	orphan := res.OrphanedResources[0]
+	if orphan.Name != "invoice_lines" || orphan.ParentName != "billing.invoices" || orphan.OrphanedCount != 2 {
+		t.Errorf("orphan = %+v, want invoice_lines -> billing.invoices (2)", orphan)
+	}
+
+	// Verify FK catalog lookup ran before DROP TABLE and post-drop count used
+	// the non-NULL key query (not NOT EXISTS against the dropped parent).
+	all := queries(rec.statements())
+	fkIdx, dropIdx, countIdx := -1, -1, -1
+	wantNonNull := `SELECT COUNT(*) FROM "billing"."invoice_lines" c WHERE c."invoice_id" IS NOT NULL`
+	for i, q := range all {
+		switch {
+		case strings.Contains(q, "pg_constraint") && fkIdx < 0:
+			fkIdx = i
+		case strings.HasPrefix(q, "DROP TABLE") && dropIdx < 0:
+			dropIdx = i
+		case q == wantNonNull:
+			countIdx = i
+		}
+	}
+	if fkIdx < 0 || dropIdx < 0 || fkIdx >= dropIdx {
+		t.Errorf("FK snapshot index %d must precede DROP TABLE index %d", fkIdx, dropIdx)
+	}
+	if countIdx < 0 || countIdx <= dropIdx {
+		t.Errorf("expected non-NULL orphan count query %q after DROP TABLE; got %q", wantNonNull, all)
+	}
+}
+
+// TestRunCascadeDeleteTestSkipsCascadedDependentTable verifies that when a
+// cascade DDL (such as DROP SCHEMA CASCADE) drops the dependent table itself,
+// orphan detection treats it as cascaded away rather than "table not found".
+func TestRunCascadeDeleteTestSkipsCascadedDependentTable(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	rec.queryRows = func(query string) driver.Rows {
+		stmts := rec.statements()
+		dropped := false
+		for _, s := range stmts {
+			if strings.HasPrefix(s.query, "DROP SCHEMA") {
+				dropped = true
+				break
+			}
+		}
+		switch {
+		case strings.Contains(query, "CASE WHEN EXISTS"):
+			if dropped {
+				return tableExistsRows(0)
+			}
+			return tableExistsRows(1)
+		case strings.Contains(query, "pg_constraint"):
+			return &tableRows{
+				cols: []string{"conname", "cs", "ct", "cc", "ps", "pt", "pc"},
+				rows: [][]driver.Value{
+					{
+						"invoice_lines_invoice_id_fkey", "billing", "invoice_lines",
+						"invoice_id", "billing", "invoices", "id",
+					},
+				},
+			}
+		default:
+			return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(0)}}}
+		}
+	}
+
+	fw := NewCascadeDeleteTestFramework("postgres")
+	res := fw.RunCascadeDeleteTest(context.Background(), db, CascadeTestScenario{
+		Name:          "drop billing schema cascade",
+		PrimaryObject: ObjectInfo{Type: "schema", SchemaName: "billing", Name: "billing"},
+		DependentObjects: []ObjectInfo{
+			{Type: "table", SchemaName: "billing", Name: "invoice_lines", Dependencies: []string{"invoices"}},
+		},
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected Error = %q (cascaded child table must not fail)", res.Error)
+	}
+	if len(res.OrphanedResources) != 0 {
+		t.Errorf("OrphanedResources = %+v, want none when child table cascaded away", res.OrphanedResources)
+	}
+}
+
+// TestRunCascadeDeleteTestUsesNotExistsWhenParentSurvives verifies that if the
+// snapshotted parent table still exists after Step 3, orphan detection uses
+// the NOT EXISTS query rather than counting every non-NULL key.
+func TestRunCascadeDeleteTestUsesNotExistsWhenParentSurvives(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	rec.queryRows = func(query string) driver.Rows {
+		switch {
+		case strings.Contains(query, "CASE WHEN EXISTS"):
+			return tableExistsRows(1)
+		case strings.Contains(query, "pg_constraint"):
+			return &tableRows{
+				cols: []string{"conname", "cs", "ct", "cc", "ps", "pt", "pc"},
+				rows: [][]driver.Value{
+					{
+						"invoice_lines_invoice_id_fkey", "billing", "invoice_lines",
+						"invoice_id", "billing", "invoices", "id",
+					},
+				},
+			}
+		case strings.Contains(query, "NOT EXISTS"):
+			return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(1)}}}
+		default:
+			return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(3)}}}
+		}
+	}
+
+	fw := NewCascadeDeleteTestFramework("postgres")
+	res := fw.RunCascadeDeleteTest(context.Background(), db, CascadeTestScenario{
+		Name:          "surviving parent check",
+		PrimaryObject: ObjectInfo{Type: "table", SchemaName: "billing", Name: "invoices"},
+		DependentObjects: []ObjectInfo{
+			{Type: "table", SchemaName: "billing", Name: "invoice_lines", Dependencies: []string{"invoices"}},
+		},
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected Error = %q", res.Error)
+	}
+	if len(res.OrphanedResources) != 1 || res.OrphanedResources[0].OrphanedCount != 1 {
+		t.Fatalf("OrphanedResources = %+v, want 1 orphan via NOT EXISTS", res.OrphanedResources)
+	}
+	foundNotExists := false
+	for _, q := range queries(rec.statements()) {
+		if strings.Contains(q, "NOT EXISTS") {
+			foundNotExists = true
+		}
+	}
+	if !foundNotExists {
+		t.Error("expected NOT EXISTS orphan count query when parent table still exists")
 	}
 }
 

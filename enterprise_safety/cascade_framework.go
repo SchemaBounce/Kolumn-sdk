@@ -145,7 +145,14 @@ func NewCascadeDeleteTestFramework(providerType string) *CascadeDeleteTestFramew
 	}
 }
 
-// RunCascadeDeleteTest executes a comprehensive cascade delete test
+// RunCascadeDeleteTest executes a comprehensive cascade delete test.
+//
+// Orphan detection inspects each dependent table's declared foreign keys from
+// the database catalog before the cascade DDL runs, then counts orphaned child
+// rows afterward against that snapshot (handling both surviving and dropped
+// parents, and skipping dependent tables that cascaded away). Relations with
+// no declared foreign key cannot be checked and fail the test explicitly rather
+// than reporting zero orphans.
 func (f *CascadeDeleteTestFramework) RunCascadeDeleteTest(ctx context.Context, db *sql.DB, scenario CascadeTestScenario) CascadeDeleteTestResult {
 	result := CascadeDeleteTestResult{
 		TestName:         scenario.Name,
@@ -175,8 +182,21 @@ func (f *CascadeDeleteTestFramework) RunCascadeDeleteTest(ctx context.Context, d
 	// Step 2: Count objects before deletion
 	result.PreDeleteCounts = f.countAllObjects(db, scenario.DependentObjects)
 
+	// Step 2.5: Snapshot each dependent table's foreign keys BEFORE the
+	// cascade DDL runs. DROP TABLE/SCHEMA ... CASCADE drops the FK constraints
+	// along with the parent, so reading the catalog only after Step 3 would
+	// see zero FKs and miss the orphaned rows left in surviving child tables.
+	fkSnapshots, err := f.snapshotDependentForeignKeys(ctx, db, scenario)
+	if err != nil {
+		result.Error = fmt.Sprintf("Orphan detection failed: %v", err)
+		if cleanupErr := f.cleanupTestEnvironment(ctx, db, scenario); cleanupErr != nil {
+			log.Printf("Cleanup warning: %v", cleanupErr)
+		}
+		return result
+	}
+
 	// Step 3: Execute cascade delete
-	err := f.executeCascadeDelete(ctx, db, scenario.PrimaryObject)
+	err = f.executeCascadeDelete(ctx, db, scenario.PrimaryObject)
 	if err != nil {
 		result.Error = fmt.Sprintf("Delete failed: %v", err)
 		return result
@@ -188,9 +208,10 @@ func (f *CascadeDeleteTestFramework) RunCascadeDeleteTest(ctx context.Context, d
 	// Step 5: Analyze cascade behavior
 	result.ActualBehavior = f.analyzeCascadeBehavior(result.PreDeleteCounts, result.PostDeleteCounts, scenario)
 
-	// Step 6: Detect orphaned resources. A check that could not run fails
-	// the test: reporting "no orphans" for it would be a fake pass.
-	orphans, err := f.detectOrphanedResources(ctx, db, scenario)
+	// Step 6: Detect orphaned resources against the pre-delete FK snapshot. A
+	// check that could not run fails the test: reporting "no orphans" for it
+	// would be a fake pass.
+	orphans, err := f.detectOrphanedResourcesFromSnapshot(ctx, db, scenario, fkSnapshots)
 	if err != nil {
 		result.Error = fmt.Sprintf("Orphan detection failed: %v", err)
 		if cleanupErr := f.cleanupTestEnvironment(ctx, db, scenario); cleanupErr != nil {
@@ -447,19 +468,71 @@ func (f *CascadeDeleteTestFramework) analyzeCascadeBehavior(preCount, postCount 
 	return actual
 }
 
-// detectOrphanedResources counts orphaned rows in every dependent table of
-// scenario. It returns an error, not an empty list, when any check cannot
-// run, so a failed check is never reported as "no orphans".
-func (f *CascadeDeleteTestFramework) detectOrphanedResources(
+// snapshotDependentForeignKeys reads the declared foreign keys of every
+// dependent table before a cascade delete runs, selecting those named by
+// obj.Dependencies (erroring on any unmatched dependency, because relations
+// with no declared foreign key cannot be checked) or, when obj.Dependencies is
+// empty, those whose parent is scenario.PrimaryObject.
+func (f *CascadeDeleteTestFramework) snapshotDependentForeignKeys(
 	ctx context.Context, db *sql.DB, scenario CascadeTestScenario,
-) ([]OrphanedResource, error) {
-	var orphans []OrphanedResource
-
-	for _, obj := range scenario.DependentObjects {
+) ([][]foreignKeyRelation, error) {
+	snapshots := make([][]foreignKeyRelation, len(scenario.DependentObjects))
+	for i, obj := range scenario.DependentObjects {
 		if obj.Type != "table" {
 			continue
 		}
-		tableOrphans, err := f.detectOrphanedRecords(ctx, db, obj)
+		qualifier := objectQualifier(f.ProviderType, obj.SchemaName, obj.DatabaseName)
+		label := formatObjectName(qualifier, obj.Name)
+		relations, err := f.loadTableForeignKeys(ctx, db, qualifier, obj.Name)
+		if err != nil {
+			return nil, fmt.Errorf("orphan check on %s: %w", label, err)
+		}
+		if len(obj.Dependencies) > 0 {
+			selected, unmatched := selectDependencyForeignKeys(relations, obj.Dependencies)
+			if len(unmatched) > 0 {
+				return nil, fmt.Errorf(
+					"orphan check on %s: dependencies %q match no foreign key on the table, so they cannot be "+
+						"checked (declare the foreign key, or name the parent as table, schema.table or table.<table>)",
+					label, unmatched)
+			}
+			snapshots[i] = selected
+			continue
+		}
+		for _, rel := range relations {
+			if foreignKeyMatchesPrimary(f.ProviderType, rel, scenario.PrimaryObject) {
+				snapshots[i] = append(snapshots[i], rel)
+			}
+		}
+	}
+	return snapshots, nil
+}
+
+// detectOrphanedResourcesFromSnapshot counts orphaned rows in every surviving
+// dependent table using the pre-delete FK snapshot. A dependent table that was
+// dropped by the cascade is skipped (not an error). For each snapshotted FK,
+// if the parent table was dropped, every child row with non-NULL FK columns is
+// counted as an orphan; if the parent still exists, rows failing NOT EXISTS are
+// counted.
+func (f *CascadeDeleteTestFramework) detectOrphanedResourcesFromSnapshot(
+	ctx context.Context, db *sql.DB, scenario CascadeTestScenario, snapshots [][]foreignKeyRelation,
+) ([]OrphanedResource, error) {
+	var orphans []OrphanedResource
+
+	for i, obj := range scenario.DependentObjects {
+		if obj.Type != "table" || i >= len(snapshots) || len(snapshots[i]) == 0 {
+			continue
+		}
+		qualifier := objectQualifier(f.ProviderType, obj.SchemaName, obj.DatabaseName)
+		label := formatObjectName(qualifier, obj.Name)
+		exists, err := f.tableExists(ctx, db, qualifier, obj.Name)
+		if err != nil {
+			return nil, fmt.Errorf("orphan check on %s: %w", label, err)
+		}
+		if !exists {
+			// The dependent table cascaded away (e.g. DROP SCHEMA CASCADE).
+			continue
+		}
+		tableOrphans, err := f.countOrphansForRelations(ctx, db, obj, label, snapshots[i], true)
 		if err != nil {
 			return nil, err
 		}
@@ -469,40 +542,66 @@ func (f *CascadeDeleteTestFramework) detectOrphanedResources(
 	return orphans, nil
 }
 
-// detectOrphanedRecords counts, for each foreign key on obj that matches
-// obj.Dependencies, the rows whose non-NULL key has no parent row. Any
-// catalog, query-building or count error is returned with the table and
-// constraint named, and so is a missing table or a dependency that matches
-// no foreign key. An empty schema or database means the connection's own.
+// detectOrphanedRecords counts, for each declared foreign key on obj that
+// matches obj.Dependencies, the rows whose non-NULL key has no parent row.
+// Relations with no declared foreign key cannot be checked and return an error.
+// Any catalog, query-building or count error is returned with the table and
+// constraint named, and so is a missing table or an unmatched dependency.
+// An empty schema resolves through search_path on PostgreSQL or DATABASE() on
+// MySQL.
 func (f *CascadeDeleteTestFramework) detectOrphanedRecords(
 	ctx context.Context, db *sql.DB, obj ObjectInfo,
 ) ([]OrphanedResource, error) {
-	var orphans []OrphanedResource
-
 	qualifier := objectQualifier(f.ProviderType, obj.SchemaName, obj.DatabaseName)
+	label := formatObjectName(qualifier, obj.Name)
 	relations, err := f.loadTableForeignKeys(ctx, db, qualifier, obj.Name)
 	if err != nil {
-		return nil, fmt.Errorf("orphan check on %s.%s: %w", qualifier, obj.Name, err)
+		return nil, fmt.Errorf("orphan check on %s: %w", label, err)
 	}
 
 	selected, unmatched := selectDependencyForeignKeys(relations, obj.Dependencies)
 	if len(unmatched) > 0 {
 		return nil, fmt.Errorf(
-			"orphan check on %s.%s: dependencies %q match no foreign key on the table, so they cannot be "+
+			"orphan check on %s: dependencies %q match no foreign key on the table, so they cannot be "+
 				"checked (declare the foreign key, or name the parent as table, schema.table or table.<table>)",
-			qualifier, obj.Name, unmatched)
+			label, unmatched)
 	}
 
-	for _, rel := range selected {
-		query, err := buildOrphanCountQuery(f.ProviderType, rel)
+	return f.countOrphansForRelations(ctx, db, obj, label, selected, false)
+}
+
+func (f *CascadeDeleteTestFramework) countOrphansForRelations(
+	ctx context.Context, db *sql.DB, obj ObjectInfo, label string,
+	relations []foreignKeyRelation, checkParentExists bool,
+) ([]OrphanedResource, error) {
+	orphans := make([]OrphanedResource, 0, len(relations))
+
+	for _, rel := range relations {
+		parentExists := true
+		if checkParentExists {
+			var err error
+			parentExists, err = f.tableExists(ctx, db, rel.ParentSchema, rel.ParentTable)
+			if err != nil {
+				return nil, fmt.Errorf("orphan check on %s, foreign key %s: %w",
+					label, rel.ConstraintName, err)
+			}
+		}
+
+		var query string
+		var err error
+		if parentExists {
+			query, err = buildOrphanCountQuery(f.ProviderType, rel)
+		} else {
+			query, err = buildNonNullKeyCountQuery(f.ProviderType, rel)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("orphan check on %s.%s: %w", qualifier, obj.Name, err)
+			return nil, fmt.Errorf("orphan check on %s: %w", label, err)
 		}
 
 		var orphanCount int
 		if err := db.QueryRowContext(ctx, query).Scan(&orphanCount); err != nil {
-			return nil, fmt.Errorf("orphan check on %s.%s, foreign key %s: %w",
-				qualifier, obj.Name, rel.ConstraintName, err)
+			return nil, fmt.Errorf("orphan check on %s, foreign key %s: %w",
+				label, rel.ConstraintName, err)
 		}
 		if orphanCount == 0 {
 			continue
