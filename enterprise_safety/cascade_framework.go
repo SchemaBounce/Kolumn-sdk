@@ -472,7 +472,10 @@ func (f *CascadeDeleteTestFramework) analyzeCascadeBehavior(preCount, postCount 
 // dependent table before a cascade delete runs, selecting those named by
 // obj.Dependencies (erroring on any unmatched dependency, because relations
 // with no declared foreign key cannot be checked) or, when obj.Dependencies is
-// empty, those whose parent is scenario.PrimaryObject.
+// empty, those whose parent is scenario.PrimaryObject. A dependent with no
+// Dependencies and no foreign key to the primary is an error too, unless it
+// lives inside the schema or database being dropped: otherwise the test
+// would report no orphans for a table it never checked.
 func (f *CascadeDeleteTestFramework) snapshotDependentForeignKeys(
 	ctx context.Context, db *sql.DB, scenario CascadeTestScenario,
 ) ([][]foreignKeyRelation, error) {
@@ -503,8 +506,38 @@ func (f *CascadeDeleteTestFramework) snapshotDependentForeignKeys(
 				snapshots[i] = append(snapshots[i], rel)
 			}
 		}
+		if len(snapshots[i]) == 0 && !dependentInsideDroppedContainer(f.ProviderType, obj, scenario.PrimaryObject) {
+			return nil, fmt.Errorf(
+				"orphan check on %s: no foreign key links it to the deleted object, so it cannot be checked "+
+					"for orphans (declare the foreign key, list its parents in Dependencies, or leave it out of "+
+					"DependentObjects)", label)
+		}
 	}
 	return snapshots, nil
+}
+
+// dependentInsideDroppedContainer reports whether obj lives inside the
+// schema (PostgreSQL) or database (MySQL) that primary drops. Such a table is
+// expected to go with the drop, so it has no orphans to check even when no
+// foreign key links it to anything.
+func dependentInsideDroppedContainer(providerType string, obj, primary ObjectInfo) bool {
+	var target string
+	switch primary.Type {
+	case "schema":
+		target = primary.Name
+		if target == "" {
+			target = primary.SchemaName
+		}
+	case "database":
+		target = primary.Name
+		if target == "" {
+			target = primary.DatabaseName
+		}
+	default:
+		return false
+	}
+	qualifier := objectQualifier(providerType, obj.SchemaName, obj.DatabaseName)
+	return target != "" && qualifier == target
 }
 
 // detectOrphanedResourcesFromSnapshot counts orphaned rows in every surviving

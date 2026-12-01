@@ -595,3 +595,72 @@ func TestTableForeignKeysQuerySkipsReferencedPartitionCopies(t *testing.T) {
 		t.Errorf("pgTableForeignKeysQuery lacks the partition-copy filter %q", want)
 	}
 }
+
+// unrelatedCatalogStub answers every table lookup with "exists" and every
+// catalog read with one foreign key from billing.invoice_lines to
+// catalog.products, which is not the object the scenarios below drop.
+func unrelatedCatalogStub(rec *recorder) {
+	rec.queryRows = func(query string) driver.Rows {
+		switch {
+		case strings.Contains(query, "CASE WHEN EXISTS"):
+			return tableExistsRows(1)
+		case strings.Contains(query, "pg_constraint"):
+			return &tableRows{
+				cols: []string{"conname", "cs", "ct", "cc", "ps", "pt", "pc"},
+				rows: [][]driver.Value{
+					{"fk_lines_products", "billing", "invoice_lines", "product_id", "catalog", "products", "id"},
+				},
+			}
+		default:
+			return &tableRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(0)}}}
+		}
+	}
+}
+
+// TestRunCascadeDeleteTestRefusesUnlinkedDependent verifies that a dependent
+// table with no Dependencies and no foreign key to the dropped object fails the
+// test before the delete runs, instead of reporting no orphans for a table it
+// never checked.
+func TestRunCascadeDeleteTestRefusesUnlinkedDependent(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	unrelatedCatalogStub(rec)
+
+	res := NewCascadeDeleteTestFramework("postgres").RunCascadeDeleteTest(context.Background(), db,
+		CascadeTestScenario{
+			Name:             "drop invoices",
+			PrimaryObject:    ObjectInfo{Type: "table", SchemaName: "billing", Name: "invoices"},
+			DependentObjects: []ObjectInfo{{Type: "table", SchemaName: "billing", Name: "invoice_lines"}},
+		})
+	if res.Success {
+		t.Fatal("RunCascadeDeleteTest succeeded although invoice_lines was never checked for orphans")
+	}
+	if !strings.Contains(res.Error, "billing.invoice_lines") ||
+		!strings.Contains(res.Error, "no foreign key links it") {
+		t.Errorf("Error = %q, want it to name billing.invoice_lines and say nothing links it", res.Error)
+	}
+	for _, q := range queries(rec.statements()) {
+		if strings.HasPrefix(q, "DROP ") {
+			t.Errorf("ran the delete although the orphan check could not be set up: %s", q)
+		}
+	}
+}
+
+// TestRunCascadeDeleteTestAllowsUnlinkedDependentInsideDroppedSchema verifies
+// that a dependent table inside the schema being dropped needs no foreign key
+// to the primary: it goes with the drop, so there is nothing to check.
+func TestRunCascadeDeleteTestAllowsUnlinkedDependentInsideDroppedSchema(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	unrelatedCatalogStub(rec)
+
+	res := NewCascadeDeleteTestFramework("postgres").RunCascadeDeleteTest(context.Background(), db,
+		CascadeTestScenario{
+			Name:             "drop billing schema",
+			PrimaryObject:    ObjectInfo{Type: "schema", Name: "billing"},
+			DependentObjects: []ObjectInfo{{Type: "table", SchemaName: "billing", Name: "invoice_lines"}},
+		})
+	if strings.Contains(res.Error, "Orphan detection failed") {
+		t.Fatalf("Error = %q, want no orphan-detection failure for a table inside the dropped schema", res.Error)
+	}
+}
