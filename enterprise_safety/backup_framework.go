@@ -565,8 +565,9 @@ func (f *BackupIntegrityFramework) getTableDataInfoContext(
 }
 
 // postgresChecksumSessionSettings pins every PostgreSQL session parameter
-// that affects CAST((t.*) AS text) formatting so two sessions with different
-// client settings produce the exact same table checksum. Each statement uses
+// that affects CAST((t.*) AS text) formatting, including lc_monetary for money
+// columns, so two sessions with different client settings produce the exact
+// same table checksum. Each statement uses
 // SET LOCAL inside a read-only transaction, so the caller's session settings
 // are never mutated.
 var postgresChecksumSessionSettings = []string{
@@ -575,6 +576,7 @@ var postgresChecksumSessionSettings = []string{
 	"SET LOCAL IntervalStyle = 'postgres'",
 	"SET LOCAL extra_float_digits = 3",
 	"SET LOCAL bytea_output = 'hex'",
+	"SET LOCAL lc_monetary = 'C'",
 }
 
 // postgresTableDataInfo computes a consistent, session-independent checksum
@@ -618,10 +620,12 @@ func postgresTableDataInfo(
 // goes through the alias t: once a table is aliased, PostgreSQL rejects its
 // own name as "invalid reference to FROM-clause entry".
 //
-// Each row's 128-bit md5 digest is combined using order-independent scalar
-// aggregates: four arbitrary-precision numeric SUMs over the 32-bit unsigned
-// chunks (so duplicate rows never cancel out, unlike pure XOR) plus two 64-bit
-// bit_xor accumulators and COUNT(*). Because no string_agg is built, memory
+// Each row's 128-bit md5 digest is split into four 32-bit unsigned chunks,
+// and each chunk is summed with an arbitrary-precision numeric SUM, alongside
+// COUNT(*). Sums are order-independent and, unlike XOR, never let duplicate
+// rows cancel out. Only SUM and COUNT are used, so the query runs on every
+// supported PostgreSQL version (bit_xor needs 14). Because no string_agg is
+// built, memory
 // stays O(1) and the query never hits PostgreSQL's 1 GB field limit on large
 // tables (~33M+ rows). An empty table yields a deterministic non-NULL md5
 // over the zeroed accumulators and row count 0.
@@ -635,9 +639,7 @@ func postgresChecksumQuery(name string) string {
 				COALESCE(SUM(('x00000000' || substr(h, 1, 8))::bit(64)::bigint), 0)::text || ':' ||
 				COALESCE(SUM(('x00000000' || substr(h, 9, 8))::bit(64)::bigint), 0)::text || ':' ||
 				COALESCE(SUM(('x00000000' || substr(h, 17, 8))::bit(64)::bigint), 0)::text || ':' ||
-				COALESCE(SUM(('x00000000' || substr(h, 25, 8))::bit(64)::bigint), 0)::text || ':' ||
-				COALESCE(bit_xor(('x' || substr(h, 1, 16))::bit(64)::bigint), 0)::text || ':' ||
-				COALESCE(bit_xor(('x' || substr(h, 17, 16))::bit(64)::bigint), 0)::text
+				COALESCE(SUM(('x00000000' || substr(h, 25, 8))::bit(64)::bigint), 0)::text
 			)
 		FROM (SELECT md5(CAST((t.*) AS text)) AS h FROM %s t) sub`, name)
 }

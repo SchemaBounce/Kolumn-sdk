@@ -187,8 +187,13 @@ func TestPostgresChecksumQueryPinsSessionAndAvoidsStringAgg(t *testing.T) {
 	if strings.Contains(strings.ToLower(query), "string_agg") {
 		t.Errorf("checksum query uses string_agg, which fails above ~33M rows:\n%s", query)
 	}
-	if !strings.Contains(query, "COALESCE(SUM(") || !strings.Contains(query, "COALESCE(bit_xor(") {
-		t.Errorf("checksum query must aggregate with COALESCE(SUM(...)) and COALESCE(bit_xor(...)):\n%s", query)
+	if got := strings.Count(query, "COALESCE(SUM("); got != 4 {
+		t.Errorf("checksum query has %d COALESCE(SUM(...)) chunk sums, want 4:\n%s", got, query)
+	}
+	// bit_xor exists only from PostgreSQL 14; using it would make the
+	// checksum fail on older servers.
+	if strings.Contains(strings.ToLower(query), "bit_xor") {
+		t.Errorf("checksum query uses bit_xor, which PostgreSQL 13 and older lack:\n%s", query)
 	}
 }
 
