@@ -244,6 +244,85 @@ func TestRunReferentialIntegrityTestPassesWhenClean(t *testing.T) {
 		t.Fatalf("expected Success=true for clean DB, got Error=%q Violations=%+v", res.Error, res.IntegrityViolations)
 	}
 	if len(st.stmts) != 2 {
-		t.Errorf("executed %d statements, want 2 (catalog + orphan count)", len(st.stmts))
+		t.Fatalf("executed %d statements, want 2 (catalog + orphan count)", len(st.stmts))
+	}
+	want := `SELECT COUNT(*) FROM "sales"."orders" c WHERE c."customer_id" IS NOT NULL ` +
+		`AND NOT EXISTS (SELECT 1 FROM "sales"."customers" p WHERE p."id" = c."customer_id")`
+	if st.stmts[1] != want {
+		t.Errorf("orphan count query =\n%s\nwant\n%s", st.stmts[1], want)
+	}
+}
+
+// TestBuildOrphanCountQueryQuotesCatalogNames verifies that names read from
+// the catalog are quoted as stored, so a mixed-case PostgreSQL table such as
+// "Post" is not folded to post, and an embedded quote cannot end the
+// identifier.
+func TestBuildOrphanCountQueryQuotesCatalogNames(t *testing.T) {
+	t.Parallel()
+
+	rel := foreignKeyRelation{
+		ConstraintName: "Post_authorId_fkey",
+		ChildSchema:    "public",
+		ChildTable:     "Post",
+		ChildColumns:   []string{"authorId"},
+		ParentSchema:   "public",
+		ParentTable:    `odd"name`,
+		ParentColumns:  []string{"id"},
+	}
+	tests := []struct {
+		provider string
+		want     string
+	}{
+		{
+			provider: "postgres",
+			want: `SELECT COUNT(*) FROM "public"."Post" c WHERE c."authorId" IS NOT NULL ` +
+				`AND NOT EXISTS (SELECT 1 FROM "public"."odd""name" p WHERE p."id" = c."authorId")`,
+		},
+		{
+			provider: "mysql",
+			want: "SELECT COUNT(*) FROM `public`.`Post` c WHERE c.`authorId` IS NOT NULL " +
+				"AND NOT EXISTS (SELECT 1 FROM `public`.`odd\"name` p WHERE p.`id` = c.`authorId`)",
+		},
+	}
+	for _, tc := range tests {
+		got, err := buildOrphanCountQuery(tc.provider, rel)
+		if err != nil {
+			t.Fatalf("%s: buildOrphanCountQuery error = %v", tc.provider, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: query =\n%s\nwant\n%s", tc.provider, got, tc.want)
+		}
+	}
+
+	backtick := rel
+	backtick.ParentTable = "odd`name"
+	got, err := buildOrphanCountQuery("mysql", backtick)
+	if err != nil || !strings.Contains(got, "`public`.`odd``name` p") {
+		t.Errorf("mysql backtick name: query = %q, err = %v; want the backtick doubled", got, err)
+	}
+
+	fk := func(childSchema, childTable string, childCols, parentCols []string) foreignKeyRelation {
+		return foreignKeyRelation{
+			ConstraintName: "fk",
+			ChildSchema:    childSchema,
+			ChildTable:     childTable,
+			ChildColumns:   childCols,
+			ParentSchema:   "s",
+			ParentTable:    "p",
+			ParentColumns:  parentCols,
+		}
+	}
+	for name, bad := range map[string]foreignKeyRelation{
+		"empty column":  fk("s", "c", []string{""}, []string{"id"}),
+		"NUL in table":  fk("s", "c\x00", []string{"a"}, []string{"id"}),
+		"empty schema":  fk("", "c", []string{"a"}, []string{"id"}),
+		"column counts": fk("s", "c", []string{"a", "b"}, []string{"id"}),
+	} {
+		if q, err := buildOrphanCountQuery("postgres", bad); err == nil {
+			t.Errorf("%s: buildOrphanCountQuery = %q, nil; want an error", name, q)
+		}
+	}
+	if q, err := buildOrphanCountQuery("sqlite", rel); err == nil {
+		t.Errorf("unsupported provider: buildOrphanCountQuery = %q, nil; want an error", q)
 	}
 }

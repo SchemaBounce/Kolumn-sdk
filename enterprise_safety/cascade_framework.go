@@ -238,6 +238,10 @@ func (f *CascadeDeleteTestFramework) RunOrphanDetectionTest(ctx context.Context,
 // for orphaned child rows whose non-NULL foreign key values have no matching
 // parent row. It fails closed whenever the database connection is nil, the
 // provider is unsupported, or any catalog/integrity query errors.
+//
+// Each foreign key costs one NOT EXISTS scan of its child table, so on a
+// large database the check can run for a long time. Bound it with ctx (a
+// deadline), or run it against a replica.
 func (f *CascadeDeleteTestFramework) RunReferentialIntegrityTest(
 	ctx context.Context, db *sql.DB,
 ) CascadeDeleteTestResult {
@@ -647,7 +651,7 @@ func (f *CascadeDeleteTestFramework) testReferentialIntegrity(
 
 	violations := make([]IntegrityViolation, 0, len(relations))
 	for _, rel := range relations {
-		query, err := buildOrphanCountQuery(rel)
+		query, err := buildOrphanCountQuery(f.ProviderType, rel)
 		if err != nil {
 			return nil, fmt.Errorf("build integrity query for %s: %w", rel.ConstraintName, err)
 		}
