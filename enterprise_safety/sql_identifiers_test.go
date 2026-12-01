@@ -395,14 +395,18 @@ func TestSaveBackupToDiskWritesPrivateFiles(t *testing.T) {
 func TestBackupHashesUnchanged(t *testing.T) {
 	// Backup IDs and metadata checksums are persisted in backup files; they
 	// must not change when the hash code is touched.
+	const (
+		wantID  = "704d8f11db0c"                     // pragma: allowlist secret
+		wantSum = "9ac1dc1ea7d56b099e59fdcab8cf3768" // pragma: allowlist secret
+	)
 	id := generateBackupID(ObjectReference{Type: "table", DatabaseName: "db", SchemaName: "public", Name: "users"})
-	if id != "704d8f11db0c" {
-		t.Errorf("generateBackupID = %q, want the md5-derived 704d8f11db0c", id)
+	if id != wantID {
+		t.Errorf("generateBackupID = %q, want the md5-derived %s", id, wantID)
 	}
 	f := NewBackupIntegrityFramework("postgres", t.TempDir())
 	sum := f.calculateMetadataChecksum(&BackupObject{Definition: "CREATE TABLE public.users (id int);", ObjectType: "table", ObjectName: "users"})
-	if sum != "9ac1dc1ea7d56b099e59fdcab8cf3768" {
-		t.Errorf("calculateMetadataChecksum = %q, want the md5 9ac1dc1ea7d56b099e59fdcab8cf3768", sum)
+	if sum != wantSum {
+		t.Errorf("calculateMetadataChecksum = %q, want the md5 %s", sum, wantSum)
 	}
 }
 
