@@ -29,6 +29,8 @@ type recorder struct {
 	// queryErr, when set, is called for every query; a non-nil result
 	// fails that query.
 	queryErr func(query string) error
+	// queryRows, when set, returns custom rows for a query; nil falls back to oneRow.
+	queryRows func(query string) driver.Rows
 }
 
 func (r *recorder) record(query string, args []driver.NamedValue) {
@@ -75,6 +77,11 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 	if c.r.queryErr != nil {
 		if err := c.r.queryErr(query); err != nil {
 			return nil, err
+		}
+	}
+	if c.r.queryRows != nil {
+		if rows := c.r.queryRows(query); rows != nil {
+			return rows, nil
 		}
 	}
 	return &oneRow{}, nil
@@ -395,39 +402,74 @@ func TestSaveBackupToDiskWritesPrivateFiles(t *testing.T) {
 func TestBackupHashesUnchanged(t *testing.T) {
 	// Backup IDs and metadata checksums are persisted in backup files; they
 	// must not change when the hash code is touched.
+	const (
+		wantID  = "704d8f11db0c"                     // pragma: allowlist secret
+		wantSum = "9ac1dc1ea7d56b099e59fdcab8cf3768" // pragma: allowlist secret
+	)
 	id := generateBackupID(ObjectReference{Type: "table", DatabaseName: "db", SchemaName: "public", Name: "users"})
-	if id != "704d8f11db0c" {
-		t.Errorf("generateBackupID = %q, want the md5-derived 704d8f11db0c", id)
+	if id != wantID {
+		t.Errorf("generateBackupID = %q, want the md5-derived %s", id, wantID)
 	}
 	f := NewBackupIntegrityFramework("postgres", t.TempDir())
 	sum := f.calculateMetadataChecksum(&BackupObject{Definition: "CREATE TABLE public.users (id int);", ObjectType: "table", ObjectName: "users"})
-	if sum != "9ac1dc1ea7d56b099e59fdcab8cf3768" {
-		t.Errorf("calculateMetadataChecksum = %q, want the md5 9ac1dc1ea7d56b099e59fdcab8cf3768", sum)
+	if sum != wantSum {
+		t.Errorf("calculateMetadataChecksum = %q, want the md5 %s", sum, wantSum)
 	}
 }
 
-func TestBuildOrphanDetectionQuery(t *testing.T) {
-	pg := NewCascadeDeleteTestFramework("postgres")
-	my := NewCascadeDeleteTestFramework("mysql")
-
-	want := `
-				SELECT COUNT(*)
-				FROM public.comments c
-				LEFT JOIN public.posts p ON c.post_id = p.id
-				WHERE p.id IS NULL`
-	if got := pg.buildOrphanDetectionQuery(ObjectInfo{SchemaName: "public", Name: "comments"}, "posts"); got != want {
-		t.Errorf("postgres query =\n%s\nwant\n%s", got, want)
+func TestBuildOrphanCountQueryRejectsUnsafeIdentifiers(t *testing.T) {
+	base := foreignKeyRelation{
+		ConstraintName: "fk_order_items_orders",
+		ChildSchema:    "public",
+		ChildTable:     "order_items",
+		ChildColumns:   []string{"order_id"},
+		ParentSchema:   "public",
+		ParentTable:    "orders",
+		ParentColumns:  []string{"id"},
 	}
-	if got := my.buildOrphanDetectionQuery(ObjectInfo{DatabaseName: "public", Name: "comments"}, "posts"); got != want {
-		t.Errorf("mysql query =\n%s\nwant\n%s", got, want)
+	want := "SELECT COUNT(*) FROM public.order_items c WHERE c.order_id IS NOT NULL " +
+		"AND NOT EXISTS (SELECT 1 FROM public.orders p WHERE p.id = c.order_id)"
+	if got, err := buildOrphanCountQuery(base); err != nil || got != want {
+		t.Fatalf("buildOrphanCountQuery = %q, %v; want %q, nil", got, err, want)
 	}
 
 	for _, name := range unsafeNames {
-		if got := pg.buildOrphanDetectionQuery(ObjectInfo{SchemaName: name, Name: "comments"}, "posts"); got != "" {
-			t.Errorf("postgres schema %q built %q, want no query", name, got)
+		badCases := []foreignKeyRelation{
+			{
+				ConstraintName: "fk", ChildSchema: name, ChildTable: "items",
+				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: "orders",
+				ParentColumns: []string{"id"},
+			},
+			{
+				ConstraintName: "fk", ChildSchema: "public", ChildTable: name,
+				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: "orders",
+				ParentColumns: []string{"id"},
+			},
+			{
+				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
+				ChildColumns: []string{name}, ParentSchema: "public", ParentTable: "orders",
+				ParentColumns: []string{"id"},
+			},
+			{
+				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
+				ChildColumns: []string{"oid"}, ParentSchema: name, ParentTable: "orders",
+				ParentColumns: []string{"id"},
+			},
+			{
+				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
+				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: name,
+				ParentColumns: []string{"id"},
+			},
+			{
+				ConstraintName: "fk", ChildSchema: "public", ChildTable: "items",
+				ChildColumns: []string{"oid"}, ParentSchema: "public", ParentTable: "orders",
+				ParentColumns: []string{name},
+			},
 		}
-		if got := my.buildOrphanDetectionQuery(ObjectInfo{DatabaseName: name, Name: "comments"}, "posts"); got != "" {
-			t.Errorf("mysql database %q built %q, want no query", name, got)
+		for _, tc := range badCases {
+			if got, err := buildOrphanCountQuery(tc); err == nil {
+				t.Errorf("buildOrphanCountQuery(%+v) = %q, nil; want error", tc, got)
+			}
 		}
 	}
 }

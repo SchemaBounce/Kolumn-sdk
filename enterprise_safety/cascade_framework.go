@@ -424,13 +424,15 @@ func (f *CascadeDeleteTestFramework) analyzeCascadeBehavior(preCount, postCount 
 	return actual
 }
 
-func (f *CascadeDeleteTestFramework) detectOrphanedResources(ctx context.Context, db *sql.DB, scenario CascadeTestScenario) []OrphanedResource {
+func (f *CascadeDeleteTestFramework) detectOrphanedResources(
+	ctx context.Context, db *sql.DB, scenario CascadeTestScenario,
+) []OrphanedResource {
 	var orphans []OrphanedResource
 
 	// Check for orphaned records in dependent tables
 	for _, obj := range scenario.DependentObjects {
 		if obj.Type == "table" {
-			tableOrphans := f.detectOrphanedRecords(db, obj)
+			tableOrphans := f.detectOrphanedRecords(ctx, db, obj)
 			orphans = append(orphans, tableOrphans...)
 		}
 	}
@@ -438,79 +440,47 @@ func (f *CascadeDeleteTestFramework) detectOrphanedResources(ctx context.Context
 	return orphans
 }
 
-func (f *CascadeDeleteTestFramework) detectOrphanedRecords(db *sql.DB, obj ObjectInfo) []OrphanedResource {
+func (f *CascadeDeleteTestFramework) detectOrphanedRecords(
+	ctx context.Context, db *sql.DB, obj ObjectInfo,
+) []OrphanedResource {
 	var orphans []OrphanedResource
 
-	// This is a simplified implementation
-	// In practice, this would analyze foreign key relationships and find records
-	// that reference non-existent parent records
+	qualifier := objectQualifier(f.ProviderType, obj.SchemaName, obj.DatabaseName)
+	relations, err := f.loadTableForeignKeys(ctx, db, qualifier, obj.Name)
+	if err != nil {
+		return orphans
+	}
 
-	for _, dependency := range obj.Dependencies {
-		// Check if records exist that reference deleted parent
+	for _, rel := range relations {
+		if !foreignKeyMatchesDependencies(rel, obj.Dependencies) {
+			continue
+		}
+
+		query, err := buildOrphanCountQuery(rel)
+		if err != nil {
+			continue
+		}
+
 		var orphanCount int
-
-		// Example query (would need to be customized per relationship)
-		query := f.buildOrphanDetectionQuery(obj, dependency)
-		if query != "" {
-			err := db.QueryRow(query).Scan(&orphanCount)
-			if err == nil && orphanCount > 0 {
-				orphan := OrphanedResource{
-					Type:           obj.Type,
-					Name:           obj.Name,
-					DatabaseName:   obj.DatabaseName,
-					SchemaName:     obj.SchemaName,
-					ParentType:     "table", // Would parse from dependency
-					ParentName:     dependency,
-					OrphanedCount:  orphanCount,
-					OrphanedSince:  time.Now(),
-					Severity:       f.calculateOrphanSeverity(orphanCount, obj.Type),
-					CleanupAction:  f.suggestCleanupAction(obj.Type, orphanCount),
-					CanAutoCleanup: f.canAutoCleanup(obj.Type),
-				}
-				orphans = append(orphans, orphan)
+		if err := db.QueryRowContext(ctx, query).Scan(&orphanCount); err == nil && orphanCount > 0 {
+			orphan := OrphanedResource{
+				Type:           obj.Type,
+				Name:           obj.Name,
+				DatabaseName:   obj.DatabaseName,
+				SchemaName:     obj.SchemaName,
+				ParentType:     "table",
+				ParentName:     rel.ParentTable,
+				OrphanedCount:  orphanCount,
+				OrphanedSince:  time.Now(),
+				Severity:       f.calculateOrphanSeverity(orphanCount, obj.Type),
+				CleanupAction:  f.suggestCleanupAction(obj.Type, orphanCount),
+				CanAutoCleanup: f.canAutoCleanup(obj.Type),
 			}
+			orphans = append(orphans, orphan)
 		}
 	}
 
 	return orphans
-}
-
-func (f *CascadeDeleteTestFramework) buildOrphanDetectionQuery(obj ObjectInfo, dependency string) string {
-	// Build provider-specific query to detect orphaned records.
-	// The schema (PostgreSQL) or database (MySQL) name goes into the SQL
-	// text, so an unsafe one builds no query, as an unknown relationship does.
-	switch f.ProviderType {
-	case "postgres":
-		// Example: Find comments without posts
-		if obj.Name == "comments" && strings.Contains(dependency, "posts") {
-			if validateSQLIdentifier("schema name", obj.SchemaName) != nil {
-				return ""
-			}
-			// #nosec G201 -- obj.SchemaName is validated above and obj.Name is the constant "comments"
-			return fmt.Sprintf(`
-				SELECT COUNT(*)
-				FROM %s.%s c
-				LEFT JOIN %s.posts p ON c.post_id = p.id
-				WHERE p.id IS NULL`,
-				obj.SchemaName, obj.Name, obj.SchemaName)
-		}
-	case "mysql":
-		// Example: Find comments without posts
-		if obj.Name == "comments" && strings.Contains(dependency, "posts") {
-			if validateSQLIdentifier("database name", obj.DatabaseName) != nil {
-				return ""
-			}
-			// #nosec G201 -- obj.DatabaseName is validated above and obj.Name is the constant "comments"
-			return fmt.Sprintf(`
-				SELECT COUNT(*)
-				FROM %s.%s c
-				LEFT JOIN %s.posts p ON c.post_id = p.id
-				WHERE p.id IS NULL`,
-				obj.DatabaseName, obj.Name, obj.DatabaseName)
-		}
-	}
-
-	return ""
 }
 
 func (f *CascadeDeleteTestFramework) checkIntegrityViolations(ctx context.Context, db *sql.DB, scenario CascadeTestScenario) []IntegrityViolation {
@@ -656,25 +626,27 @@ func (f *CascadeDeleteTestFramework) updateMetrics(result CascadeDeleteTestResul
 }
 
 func (f *CascadeDeleteTestFramework) calculateOrphanSeverity(count int, objectType string) string {
-	if count == 0 {
+	switch {
+	case count == 0:
 		return "NONE"
-	} else if count < 10 {
+	case count < 10:
 		return "LOW"
-	} else if count < 100 {
+	case count < 100:
 		return "MEDIUM"
-	} else if count < 1000 {
+	case count < 1000:
 		return "HIGH"
-	} else {
+	default:
 		return "CRITICAL"
 	}
 }
 
 func (f *CascadeDeleteTestFramework) suggestCleanupAction(objectType string, count int) string {
-	if count == 0 {
+	switch {
+	case count == 0:
 		return "No action needed"
-	} else if count < 10 {
+	case count < 10:
 		return "Manual cleanup recommended"
-	} else {
+	default:
 		return "Automated cleanup required"
 	}
 }
