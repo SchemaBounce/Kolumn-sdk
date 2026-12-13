@@ -152,7 +152,9 @@ func NewCascadeDeleteTestFramework(providerType string) *CascadeDeleteTestFramew
 // rows afterward against that snapshot (handling both surviving and dropped
 // parents, and skipping dependent tables that cascaded away). Relations with
 // no declared foreign key cannot be checked and fail the test explicitly rather
-// than reporting zero orphans.
+// than reporting zero orphans. The one exception is a dependent table inside
+// the schema or database being dropped, which needs no foreign key because the
+// drop removes it; if it is still there after the delete, the test fails.
 func (f *CascadeDeleteTestFramework) RunCascadeDeleteTest(ctx context.Context, db *sql.DB, scenario CascadeTestScenario) CascadeDeleteTestResult {
 	result := CascadeDeleteTestResult{
 		TestName:         scenario.Name,
@@ -542,7 +544,10 @@ func dependentInsideDroppedContainer(providerType string, obj, primary ObjectInf
 
 // detectOrphanedResourcesFromSnapshot counts orphaned rows in every surviving
 // dependent table using the pre-delete FK snapshot. A dependent table that was
-// dropped by the cascade is skipped (not an error). For each snapshotted FK,
+// dropped by the cascade is skipped (not an error). A surviving dependent with
+// no snapshotted FK is an error: snapshotDependentForeignKeys only lets one
+// through when the drop should have removed it, so it was never checked. For
+// each snapshotted FK,
 // if the parent table was dropped, every child row with non-NULL FK columns is
 // counted as an orphan; if the parent still exists, rows failing NOT EXISTS are
 // counted.
@@ -552,8 +557,12 @@ func (f *CascadeDeleteTestFramework) detectOrphanedResourcesFromSnapshot(
 	var orphans []OrphanedResource
 
 	for i, obj := range scenario.DependentObjects {
-		if obj.Type != "table" || i >= len(snapshots) || len(snapshots[i]) == 0 {
+		if obj.Type != "table" {
 			continue
+		}
+		var relations []foreignKeyRelation
+		if i < len(snapshots) {
+			relations = snapshots[i]
 		}
 		qualifier := objectQualifier(f.ProviderType, obj.SchemaName, obj.DatabaseName)
 		label := formatObjectName(qualifier, obj.Name)
@@ -565,7 +574,18 @@ func (f *CascadeDeleteTestFramework) detectOrphanedResourcesFromSnapshot(
 			// The dependent table cascaded away (e.g. DROP SCHEMA CASCADE).
 			continue
 		}
-		tableOrphans, err := f.countOrphansForRelations(ctx, db, obj, label, snapshots[i], true)
+		if len(relations) == 0 {
+			// Only a table inside the dropped schema or database gets here
+			// with nothing to check: the snapshot let it through because the
+			// drop was expected to take it along. It is still here, so it was
+			// never checked, and reporting no orphans for it would be a fake
+			// pass.
+			return nil, fmt.Errorf(
+				"orphan check on %s: the table still exists after the delete, but no foreign key links it to "+
+					"the deleted object, so it was never checked for orphans (it was expected to go with the "+
+					"dropped schema or database)", label)
+		}
+		tableOrphans, err := f.countOrphansForRelations(ctx, db, obj, label, relations, true)
 		if err != nil {
 			return nil, err
 		}

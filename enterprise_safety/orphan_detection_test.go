@@ -652,7 +652,7 @@ func TestRunCascadeDeleteTestRefusesUnlinkedDependent(t *testing.T) {
 func TestRunCascadeDeleteTestAllowsUnlinkedDependentInsideDroppedSchema(t *testing.T) {
 	t.Parallel()
 	db, rec := newRecordingDB(t)
-	unrelatedCatalogStub(rec)
+	droppedSchemaCatalogStub(rec)
 
 	res := NewCascadeDeleteTestFramework("postgres").RunCascadeDeleteTest(context.Background(), db,
 		CascadeTestScenario{
@@ -660,7 +660,56 @@ func TestRunCascadeDeleteTestAllowsUnlinkedDependentInsideDroppedSchema(t *testi
 			PrimaryObject:    ObjectInfo{Type: "schema", Name: "billing"},
 			DependentObjects: []ObjectInfo{{Type: "table", SchemaName: "billing", Name: "invoice_lines"}},
 		})
-	if strings.Contains(res.Error, "Orphan detection failed") {
-		t.Fatalf("Error = %q, want no orphan-detection failure for a table inside the dropped schema", res.Error)
+	if res.Error != "" {
+		t.Fatalf("Error = %q, want none for a table that went with the dropped schema", res.Error)
+	}
+}
+
+// droppedSchemaCatalogStub is unrelatedCatalogStub, except that a table
+// lookup answers "gone" once a DROP SCHEMA has run, the way the catalog does
+// after a schema drop takes its tables with it.
+func droppedSchemaCatalogStub(rec *recorder) {
+	unrelatedCatalogStub(rec)
+	base := rec.queryRows
+	rec.queryRows = func(query string) driver.Rows {
+		if strings.Contains(query, "CASE WHEN EXISTS") {
+			for _, s := range rec.statements() {
+				if strings.HasPrefix(s.query, "DROP SCHEMA") {
+					return tableExistsRows(0)
+				}
+			}
+		}
+		return base(query)
+	}
+}
+
+// TestRunCascadeDeleteTestRefusesExemptDependentThatSurvives verifies that a
+// dependent table exempted from the foreign key requirement because it lies
+// inside the dropped schema fails the test when it is still there after the
+// delete. The exemption assumes the drop takes the table with it; when it does
+// not (for example DROP SCHEMA IF EXISTS on a name PostgreSQL folds to another
+// schema), the table was never checked for orphans and must not read as clean.
+func TestRunCascadeDeleteTestRefusesExemptDependentThatSurvives(t *testing.T) {
+	t.Parallel()
+	db, rec := newRecordingDB(t)
+	unrelatedCatalogStub(rec) // every table lookup answers "exists", also after the drop
+
+	res := NewCascadeDeleteTestFramework("postgres").RunCascadeDeleteTest(context.Background(), db,
+		CascadeTestScenario{
+			Name:             "drop billing schema",
+			PrimaryObject:    ObjectInfo{Type: "schema", Name: "billing"},
+			DependentObjects: []ObjectInfo{{Type: "table", SchemaName: "billing", Name: "invoice_lines"}},
+		})
+	if res.Success {
+		t.Fatal("RunCascadeDeleteTest succeeded although billing.invoice_lines survived the drop unchecked")
+	}
+	if !strings.Contains(res.Error, "billing.invoice_lines") ||
+		!strings.Contains(res.Error, "still exists after the delete") {
+		t.Errorf("Error = %q, want it to name billing.invoice_lines and say it still exists after the delete",
+			res.Error)
+	}
+	if len(res.OrphanedResources) != 0 {
+		t.Errorf("OrphanedResources = %+v, want none reported for a table that was never checked",
+			res.OrphanedResources)
 	}
 }
