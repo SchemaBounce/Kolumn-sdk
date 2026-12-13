@@ -6,6 +6,7 @@ go 1.22.0
 
 require (
 	github.com/flosch/pongo2/v6 v6.0.0
+	github.com/lib/pq v1.12.3
 	github.com/stretchr/testify v1.11.1
 )
 

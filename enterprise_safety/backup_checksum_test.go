@@ -158,12 +158,22 @@ func TestPostgresChecksumQueryPinsSessionAndAvoidsStringAgg(t *testing.T) {
 		t.Errorf("txRollbacks = %d, want 1", st.txRollbacks)
 	}
 
-	wantLen := len(postgresChecksumSessionSettings) + 1
-	if len(st.stmts) != wantLen {
-		t.Fatalf("statements (%d) = %q, want %d SET LOCAL + 1 checksum query",
-			len(st.stmts), st.stmts, len(postgresChecksumSessionSettings))
+	// Written out as literals, not read from postgresChecksumSessionSettings:
+	// comparing against the slice itself would stay green if a setting were
+	// deleted from it, which is exactly the regression this guards.
+	wantSets := []string{
+		"SET LOCAL DateStyle = 'ISO, MDY'",
+		"SET LOCAL TimeZone = 'UTC'",
+		"SET LOCAL IntervalStyle = 'postgres'",
+		"SET LOCAL extra_float_digits = 3",
+		"SET LOCAL bytea_output = 'hex'",
+		"SET LOCAL lc_monetary = 'C'",
 	}
-	for i, wantSet := range postgresChecksumSessionSettings {
+	if len(st.stmts) != len(wantSets)+1 {
+		t.Fatalf("statements (%d) = %q, want %d SET LOCAL + 1 checksum query",
+			len(st.stmts), st.stmts, len(wantSets))
+	}
+	for i, wantSet := range wantSets {
 		if st.stmts[i] != wantSet {
 			t.Errorf("statement[%d] = %q, want %q", i, st.stmts[i], wantSet)
 		}
@@ -213,8 +223,9 @@ func TestPostgresChecksumQueryErrorIsReturned(t *testing.T) {
 		f := NewBackupIntegrityFramework("postgres", t.TempDir())
 
 		_, _, _, err := f.getTableDataInfo(db, ObjectReference{Type: "table", SchemaName: "public", Name: "orders"})
-		if err == nil || !strings.Contains(err.Error(), "invalid reference") {
-			t.Fatalf("getTableDataInfo error = %v, want the checksum query's error", err)
+		if err == nil || !strings.Contains(err.Error(), "invalid reference") ||
+			!strings.Contains(err.Error(), "checksum public.orders:") {
+			t.Fatalf("getTableDataInfo error = %v, want the checksum query's error wrapped with public.orders", err)
 		}
 	})
 
@@ -225,8 +236,9 @@ func TestPostgresChecksumQueryErrorIsReturned(t *testing.T) {
 		f := NewBackupIntegrityFramework("postgres", t.TempDir())
 
 		_, _, _, err := f.getTableDataInfo(db, ObjectReference{Type: "table", SchemaName: "public", Name: "orders"})
-		if err == nil || !strings.Contains(err.Error(), "pin session settings") {
-			t.Fatalf("getTableDataInfo error = %v, want SET LOCAL error", err)
+		if err == nil || !strings.Contains(err.Error(), "permission denied") ||
+			!strings.Contains(err.Error(), "pin session settings for public.orders") {
+			t.Fatalf("getTableDataInfo error = %v, want the SET LOCAL error wrapped with public.orders", err)
 		}
 	})
 }
