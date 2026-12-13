@@ -297,7 +297,7 @@ following the same patterns used in the SDK.
 ## Examples
 
 See the Kolumn provider implementation at
-`/mnt/c/git/Kolumn/providers/kolumn/schema_consistency_test.go` for a complete example of how the
+`../Kolumn/providers/kolumn/schema_consistency_test.go` for a complete example of how the
 framework is used in practice.
 
 ## Support
