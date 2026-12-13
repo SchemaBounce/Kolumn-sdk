@@ -29,6 +29,8 @@ type recorder struct {
 	// queryErr, when set, is called for every query; a non-nil result
 	// fails that query.
 	queryErr func(query string) error
+	// queryRows, when set, returns custom rows for a query; nil falls back to oneRow.
+	queryRows func(query string) driver.Rows
 }
 
 func (r *recorder) record(query string, args []driver.NamedValue) {
@@ -75,6 +77,11 @@ func (c *recordingConn) QueryContext(_ context.Context, query string, args []dri
 	if c.r.queryErr != nil {
 		if err := c.r.queryErr(query); err != nil {
 			return nil, err
+		}
+	}
+	if c.r.queryRows != nil {
+		if rows := c.r.queryRows(query); rows != nil {
+			return rows, nil
 		}
 	}
 	return &oneRow{}, nil
@@ -410,28 +417,36 @@ func TestBackupHashesUnchanged(t *testing.T) {
 	}
 }
 
-func TestBuildOrphanDetectionQuery(t *testing.T) {
-	pg := NewCascadeDeleteTestFramework("postgres")
-	my := NewCascadeDeleteTestFramework("mysql")
-
-	want := `
-				SELECT COUNT(*)
-				FROM public.comments c
-				LEFT JOIN public.posts p ON c.post_id = p.id
-				WHERE p.id IS NULL`
-	if got := pg.buildOrphanDetectionQuery(ObjectInfo{SchemaName: "public", Name: "comments"}, "posts"); got != want {
-		t.Errorf("postgres query =\n%s\nwant\n%s", got, want)
-	}
-	if got := my.buildOrphanDetectionQuery(ObjectInfo{DatabaseName: "public", Name: "comments"}, "posts"); got != want {
-		t.Errorf("mysql query =\n%s\nwant\n%s", got, want)
-	}
-
+// TestBuildOrphanCountQueryQuotesEveryCatalogName verifies that names which
+// validateSQLIdentifier would reject as unquoted identifiers are written as a
+// single quoted identifier when they come from the catalog, and that an empty
+// name is refused.
+func TestBuildOrphanCountQueryQuotesEveryCatalogName(t *testing.T) {
+	t.Parallel()
 	for _, name := range unsafeNames {
-		if got := pg.buildOrphanDetectionQuery(ObjectInfo{SchemaName: name, Name: "comments"}, "posts"); got != "" {
-			t.Errorf("postgres schema %q built %q, want no query", name, got)
+		rel := foreignKeyRelation{
+			ConstraintName: "fk",
+			ChildSchema:    "public",
+			ChildTable:     name,
+			ChildColumns:   []string{"order_id"},
+			ParentSchema:   "public",
+			ParentTable:    "orders",
+			ParentColumns:  []string{"id"},
 		}
-		if got := my.buildOrphanDetectionQuery(ObjectInfo{DatabaseName: name, Name: "comments"}, "posts"); got != "" {
-			t.Errorf("mysql database %q built %q, want no query", name, got)
+		got, err := buildOrphanCountQuery("postgres", rel)
+		if name == "" {
+			if err == nil {
+				t.Errorf("empty table name: buildOrphanCountQuery = %q, nil; want an error", got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("table %q: buildOrphanCountQuery error = %v", name, err)
+			continue
+		}
+		want := `FROM "public".` + `"` + strings.ReplaceAll(name, `"`, `""`) + `" c WHERE`
+		if !strings.Contains(got, want) {
+			t.Errorf("table %q: query = %q, want it to contain %q", name, got, want)
 		}
 	}
 }
